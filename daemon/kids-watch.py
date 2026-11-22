@@ -735,6 +735,8 @@ def dispatch(store, args):
             watchlib._ensure_kid(config, state)
         elif cmd == "set-age":
             watchlib.set_kid_age(config, _pin(), args[1], args[2])
+        elif cmd == "set-pal":
+            watchlib.set_kid_pal(config, _pin(), args[1], args[2], args[3] if len(args) > 3 else 1)
         elif cmd == "set-minutes":
             watchlib.set_number(config, _pin(), args[1], args[2], 0, 600 if args[1] == "daily_minutes" else 180)
         elif cmd == "set-choice":

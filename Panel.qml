@@ -32,6 +32,13 @@ Panel {
   property var jobs: []
   property var currentJob: null
   property string gameAnswer: ""
+  property string seenKidId: ""
+  property string seenGameStatus: ""
+  property bool lowLatched: false
+  property int hopToken: 0
+  property int waveToken: 0
+  property int shakeToken: 0
+  property int settleToken: 0
 
   readonly property bool parentOpen: unlockedPin !== "" && nowMs < unlockedUntil
   readonly property bool daemonLive: Number(state.updated_at || 0) > 0 && (nowMs / 1000 - Number(state.updated_at)) < 8
@@ -84,6 +91,26 @@ Panel {
     if (!state.armed || budget <= 0) return 0
     return Math.max(0, Math.min(1, left / budget))
   }
+  readonly property bool kidWatch: page === "" && state.armed === true
+  readonly property string activeShape: state.active_kid_shape || "pebble"
+  readonly property string activeInk: state.active_kid_color || "teal"
+  readonly property bool palMotion: state.pal_motion !== false
+  readonly property var loudItems: actionItems.filter(function(item) { return item && item.quiet === false })
+  readonly property var quietItems: actionItems.filter(function(item) { return !item || item.quiet !== false })
+  readonly property string palPose: {
+    if (page === "games") {
+      var g = game || ({})
+      if (g.status === "try_again") return g.kind === "math" ? "think" : "still"
+      if (g.kind === "reading" && g.status === "listening") return "listen"
+      if (g.kind === "math" && g.status === "playing") return "think"
+      if (g.kind === "reading" && g.status === "playing") return "still"
+      return "watch"
+    }
+    if (state.over_day === true) return "asleep"
+    if (state.video && state.video.status === "blocked") return "frown"
+    if (state.video && state.video.status === "checking") return "glance"
+    return "watch"
+  }
 
   function liveSeconds(base) {
     if (base === null || base === undefined || base === "") return 0
@@ -122,6 +149,15 @@ Panel {
     return strings.t("parent.minutes").arg(Commons.I18n.formatNumber(value))
   }
 
+  function palName(shape) {
+    if (shape === "tile") return strings.t("pal.tile")
+    if (shape === "drop") return strings.t("pal.drop")
+    if (shape === "moon") return strings.t("pal.moon")
+    if (shape === "sprout") return strings.t("pal.sprout")
+    if (shape === "star") return strings.t("pal.star")
+    return strings.t("pal.pebble")
+  }
+
   function buildActions() {
     var items = []
     var _page = page
@@ -130,17 +166,21 @@ Panel {
     var _game = _state.game || ({})
     if (_page === "pin") return items
     if (_page === "games") {
-      items.push({ id: "back", label: strings.t("games.back"), value: "" })
-      if (_game.kind && (_game.status === "playing" || _game.status === "try_again" || _game.status === "listening")) {
-        items.push({ id: "game-cancel", label: strings.t("games.cancel"), value: "" })
-        if (_game.kind === "reading" && _game.status !== "listening")
-          items.push({ id: "game-listen", label: strings.t("games.listen"), value: strings.t("games.reward").arg(clockText(_game.reward_sec || 0)) })
-        if (_game.kind === "math")
-          items.push({ id: "game-submit", label: strings.t("games.submit"), value: gameAnswer || "—" })
-      } else {
-        items.push({ id: "game-math", label: _game.status === "won" ? strings.t("games.another") : strings.t("games.math"), value: "" })
-        items.push({ id: "game-reading", label: strings.t("games.reading"), value: "" })
+      var playing = _game.kind && (_game.status === "playing" || _game.status === "try_again" || _game.status === "listening")
+      if (!playing) {
+        items.push({ id: "game-math", label: _game.status === "won" ? strings.t("games.another") : strings.t("games.math"), value: "", quiet: false })
+        items.push({ id: "game-reading", label: strings.t("games.reading"), value: "", quiet: false })
+      } else if (_game.kind === "reading") {
+        var listening = _game.status === "listening"
+        items.push({
+          id: listening ? "game-listening" : "game-listen",
+          label: listening ? strings.t("games.listening") : strings.t("games.listen"),
+          value: listening ? "" : strings.t("games.reward").arg(clockText(_game.reward_sec || 0)),
+          quiet: false
+        })
       }
+      items.push({ id: "back", label: strings.t("games.back"), value: "", quiet: true })
+      if (playing) items.push({ id: "game-cancel", label: strings.t("games.cancel"), value: "", quiet: true })
       return items
     }
     if (_page === "parent") {
@@ -151,6 +191,7 @@ Panel {
       items.push({ id: "lock", label: strings.t("parent.lock"), value: _state.enforce_time ? "On" : "Off" })
       items.push({ id: "pause", label: strings.t("parent.pause"), value: _state.enforce_video ? "On" : "Off" })
       items.push({ id: "judge", label: strings.t("parent.judge"), value: _state.judge === "active" ? strings.t("parent.active") : strings.t("parent.youngest") })
+      items.push({ id: "pal-motion", label: strings.t("parent.palMotion"), value: _state.pal_motion === false ? "Off" : "On" })
       items.push({ id: "add-time", label: strings.t("action.addTime"), value: "" })
       if (_state.video && _state.video.id) items.push({ id: "allow", label: strings.t("action.allow"), value: "" })
       items.push({ id: "add-kid", label: strings.t("action.addKid"), value: "" })
@@ -162,14 +203,27 @@ Panel {
           value: strings.t("parent.age").arg(Commons.I18n.formatNumber(kids[i].age)),
           adjustable: true
         })
+        items.push({
+          id: "pal:" + kids[i].id,
+          label: strings.t("parent.pal"),
+          value: palName(kids[i].shape),
+          adjustable: true,
+          markShape: String(kids[i].shape || "pebble"),
+          markInk: String(kids[i].color || "teal")
+        })
         items.push({ id: "remove:" + kids[i].id, label: strings.t("parent.remove").arg(String(kids[i].name || "")), value: "" })
       }
       items.push({ id: "lock-parent", label: strings.t("action.lockParent"), value: "" })
       return items
     }
+    if (_page === "" && _state.armed) {
+      items.push({ id: "games", label: strings.t("action.games"), value: "", quiet: false })
+      if (_state.kid_count > 1) items.push({ id: "end", label: strings.t("action.done"), value: "", quiet: false })
+      items.push({ id: "parent", label: strings.t("action.parent"), value: "", quiet: true })
+      return items
+    }
     if (!_state.pin_set) items.push({ id: "setpin", label: strings.t("action.setPin"), value: "" })
     else items.push({ id: "parent", label: strings.t("action.parent"), value: "" })
-    if (_state.armed) items.push({ id: "games", label: strings.t("action.games"), value: earnedLeft > 0 ? clockText(earnedLeft) : "" })
     if (_state.kid_count > 1) items.push({ id: "end", label: strings.t("action.done"), value: "" })
     return items
   }
@@ -270,6 +324,9 @@ Panel {
       enqueue(["game-cancel"], ({}), "game")
     } else if (id === "game-submit") submitGameAnswer()
     else if (id === "game-listen") enqueue(["game-listen", "12"], ({}), "game-listen")
+    else if (id === "game-listening") return
+    else if (id === "pal-motion") enqueue(["set-choice", "pal_motion", state.pal_motion === false ? "on" : "off"], envPin(), "choice")
+    else if (String(id).indexOf("pal:") === 0) enqueue(["set-pal", String(id).substring(4), "color", "1"], envPin(), "pal")
     else if (id === "end") enqueue(["end-turn"], ({}), "end-turn")
     else if (id === "lock-parent") {
       unlockedPin = ""
@@ -313,7 +370,43 @@ Panel {
       for (var i = 0; i < kids.length; i++) if (kids[i].id === kidId) age = Number(kids[i].age)
       age = Math.max(1, Math.min(17, age + direction))
       enqueue(["set-age", kidId, String(age)], envPin(), "age")
+    } else if (String(id).indexOf("pal:") === 0) {
+      enqueue(["set-pal", String(id).substring(4), "shape", String(direction)], envPin(), "pal")
     }
+  }
+
+  function rowSelected(id) {
+    if (page === "pin" || !actionItems.length) return false
+    var item = actionItems[Math.max(0, Math.min(actionItems.length - 1, cursorIndex))]
+    return !!(item && item.id === id)
+  }
+
+  function noteKidAndGame() {
+    var id = String(state.active_kid || "")
+    if (id === "") {
+      seenKidId = ""
+    } else {
+      if (seenKidId !== "" && id !== seenKidId && (page === "" || page === "games"))
+        waveToken = waveToken + 1
+      seenKidId = id
+    }
+    var st = String((state.game && state.game.status) || "")
+    if (page === "games") {
+      if (st === "won" && seenGameStatus !== "won") hopToken = hopToken + 1
+      if (st === "try_again" && seenGameStatus !== "try_again") shakeToken = shakeToken + 1
+    }
+    seenGameStatus = st
+  }
+
+  function noteLowTime() {
+    if (budgetFraction >= 0.2) {
+      lowLatched = false
+      return
+    }
+    if (!opened || page !== "" || !state.armed || state.over_day === true || budgetFraction <= 0) return
+    if (lowLatched) return
+    lowLatched = true
+    hopToken = hopToken + 1
   }
 
   function addKid() {
@@ -367,6 +460,13 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onActionItemsChanged: if (cursorIndex >= actionItems.length) cursorIndex = 0
+  onStateChanged: noteKidAndGame()
+  onPageChanged: noteLowTime()
+  onBudgetFractionChanged: noteLowTime()
+  onOpenedChanged: if (opened) {
+    settleToken = settleToken + 1
+    noteLowTime()
+  }
 
   Timer {
     interval: 1000
@@ -477,10 +577,58 @@ Panel {
 
           Item {
             width: parent.width
-            implicitHeight: Math.max(heroText.implicitHeight, heroTime.implicitHeight)
+            implicitHeight: Math.max(root.kidWatch ? kidHero.implicitHeight : heroText.implicitHeight, heroTime.implicitHeight)
+
+            Row {
+              id: kidHero
+              visible: root.kidWatch
+              width: parent.width - heroTime.width - Style.space(10)
+              spacing: Style.space(10)
+
+              Pal {
+                id: watchPal
+                width: Math.max(Style.space(56), Style.font.display + Style.font.body)
+                height: width
+                shape: root.activeShape
+                ink: root.activeInk
+                pose: root.palPose
+                motion: root.palMotion
+                hopToken: root.hopToken
+                waveToken: root.waveToken
+                shakeToken: root.shakeToken
+                settleToken: root.settleToken
+              }
+
+              Column {
+                width: kidHero.width - watchPal.width - kidHero.spacing
+                spacing: Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.state.active_kid_name || ""
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+                Text {
+                  visible: root.state.kid_count > 1
+                  textFormat: Text.PlainText
+                  text: strings.t("hero.turn").arg(root.state.active_kid_name || "")
+                  color: Qt.darker(root.foreground, 1.25)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+              }
+            }
 
             Column {
               id: heroText
+              visible: !root.kidWatch
               width: parent.width - heroTime.width - Style.space(10)
               spacing: Style.space(2)
               Text {
@@ -496,6 +644,7 @@ Panel {
                 elide: Text.ElideRight
               }
               Text {
+                visible: root.page !== "games"
                 textFormat: Text.PlainText
                 text: root.heroSub.toUpperCase()
                 color: Qt.darker(root.foreground, 1.4)
@@ -521,9 +670,27 @@ Panel {
             }
           }
 
+          Text {
+            visible: root.page === ""
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            color: root.kidWatch && root.alert ? root.urgent : Qt.darker(root.foreground, 1.25)
+            font.family: root.fontFamily
+            font.pixelSize: root.kidWatch ? Style.font.title : Style.font.body
+            text: {
+              if (!root.state.pin_set) return strings.t("status.setupPin")
+              if (!(root.state.kids && root.state.kids.length)) return strings.t("status.setupKid")
+              if (root.state.over_day === true) return strings.t("status.timeUp")
+              if (root.state.video && root.state.video.status === "blocked") return strings.t("status.blocked")
+              if (root.state.video && root.state.video.status === "checking") return strings.t("status.checkingPlay")
+              return root.videoLine()
+            }
+          }
+
           Item {
             width: parent.width
-            implicitHeight: Style.space(8)
+            implicitHeight: (root.kidWatch || root.page === "games") ? Style.space(12) : Style.space(8)
             visible: root.page !== "pin" && root.state.armed === true
 
             Rectangle {
@@ -536,26 +703,8 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               height: parent.height
               radius: height / 2
-              color: root.alert ? root.urgent : root.foreground
+              color: (root.kidWatch || root.page === "games") ? gamePal.inkColor : (root.alert ? root.urgent : root.foreground)
               width: Math.max(height, parent.width * root.budgetFraction)
-            }
-          }
-
-          Text {
-            visible: root.page === ""
-            width: parent.width
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            color: Qt.darker(root.foreground, 1.25)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            text: {
-              if (!root.state.pin_set) return strings.t("status.setupPin")
-              if (!(root.state.kids && root.state.kids.length)) return strings.t("status.setupKid")
-              if (root.state.over_day === true) return strings.t("status.timeUp")
-              if (root.state.video && root.state.video.status === "blocked") return strings.t("status.blocked")
-              if (root.state.video && root.state.video.status === "checking") return strings.t("status.checkingPlay")
-              return root.videoLine()
             }
           }
 
@@ -570,16 +719,6 @@ Panel {
           }
 
           Text {
-            visible: root.page === "" && root.state.armed === true && Number(root.state.judge_age) > 0
-            width: parent.width
-            textFormat: Text.PlainText
-            color: Qt.darker(root.foreground, 1.45)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            text: strings.t("video.age").arg(Commons.I18n.formatNumber(root.state.judge_age || 0))
-          }
-
-          Text {
             visible: root.notice !== ""
             width: parent.width
             wrapMode: Text.WordWrap
@@ -591,19 +730,40 @@ Panel {
           }
 
           Column {
+            id: gameColumn
             visible: root.page === "games"
             width: parent.width
             spacing: Style.space(8)
+            property int storyPx: Math.max(Style.font.display, Style.font.title + 8)
+            property bool readingStory: root.game.kind === "reading" && !!(root.game.prompt && root.game.prompt.length)
+
+            Pal {
+              id: gamePal
+              width: readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
+              height: width
+              shape: root.activeShape
+              ink: root.activeInk
+              pose: root.palPose
+              motion: root.palMotion
+              hopToken: root.hopToken
+              waveToken: root.waveToken
+              shakeToken: root.shakeToken
+              settleToken: root.settleToken
+            }
 
             Text {
               width: parent.width
               wrapMode: Text.WordWrap
               textFormat: Text.PlainText
-              color: Qt.darker(root.foreground, 1.25)
+              color: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: gameColumn.readingStory ? gameColumn.storyPx : Style.font.title
+              font.bold: gameColumn.readingStory
+              visible: text !== ""
               text: {
-                if (root.gamePlaying || root.game.status === "won") return String(root.game.prompt || root.game.message || "")
+                if ((root.gamePlaying || root.game.status === "won") && root.game.prompt)
+                  return String(root.game.prompt)
+                if (root.game.status === "won") return ""
                 return strings.t("games.pick")
               }
             }
@@ -613,9 +773,9 @@ Panel {
               width: parent.width
               wrapMode: Text.WordWrap
               textFormat: Text.PlainText
-              color: root.game.status === "won" ? root.foreground : root.urgent
+              color: root.game.status === "won" ? gamePal.inkColor : root.urgent
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              font.pixelSize: Style.font.title
               text: String(root.game.message || "")
             }
 
@@ -646,7 +806,8 @@ Panel {
               text: root.gameAnswer.length ? root.gameAnswer : " "
               color: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.title
+              font.pixelSize: Math.max(gameColumn.storyPx, Style.space(48))
+              font.bold: true
               width: parent.width
               horizontalAlignment: Text.AlignHCenter
             }
@@ -664,8 +825,8 @@ Panel {
                   required property string modelData
                   required property int index
                   width: (parent.width - Style.space(12)) / 3
-                  height: Style.space(40)
-                  radius: Math.min(4, Style.cornerRadius)
+                  height: Style.space(60)
+                  radius: Math.min(8, Style.cornerRadius)
                   color: gamePadHover.hovered ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
 
                   HoverHandler { id: gamePadHover; cursorShape: Qt.PointingHandCursor }
@@ -684,7 +845,7 @@ Panel {
                     text: modelData
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
+                    font.pixelSize: Style.font.title
                   }
                 }
               }
@@ -760,6 +921,16 @@ Panel {
               font.pixelSize: Style.font.caption
             }
 
+            Text {
+              visible: Number(root.state.judge_age) > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              color: Qt.darker(root.foreground, 1.45)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              text: strings.t("video.age").arg(Commons.I18n.formatNumber(root.state.judge_age || 0))
+            }
+
             Row {
               width: parent.width
               spacing: Style.space(8)
@@ -790,7 +961,53 @@ Panel {
           }
 
           Repeater {
-            model: root.page === "pin" ? [] : (root.page === "games" && root.gamePlaying && root.game.kind === "math" ? root.actionItems.filter(function(item) { return item.id !== "game-submit" }) : root.actionItems)
+            model: root.page === "pin" ? [] : root.loudItems
+            delegate: Rectangle {
+              required property var modelData
+              required property int index
+              width: column.width
+              height: Style.space(54)
+              radius: Math.min(8, Style.cornerRadius)
+              color: tileHover.hovered || root.rowSelected(modelData.id)
+                ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
+
+              HoverHandler { id: tileHover; cursorShape: Qt.PointingHandCursor }
+              TapHandler { onTapped: root.activate(modelData.id) }
+
+              Column {
+                anchors.centerIn: parent
+                width: parent.width - Style.space(16)
+                spacing: 0
+
+                Text {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: modelData.label
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+                Text {
+                  visible: !!(modelData.value && String(modelData.value).length)
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: String(modelData.value || "")
+                  color: Qt.darker(root.foreground, 1.25)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+              }
+            }
+          }
+
+          Repeater {
+            model: root.page === "pin" ? [] : root.quietItems
             delegate: ActionRow {
               required property var modelData
               required property int index
@@ -798,10 +1015,13 @@ Panel {
               label: modelData.label
               value: modelData.value || ""
               adjustable: modelData.adjustable === true
-              selected: root.cursorIndex === index && root.page !== "pin"
+              markShape: modelData.markShape || ""
+              markInk: modelData.markInk || ""
+              selected: root.rowSelected(modelData.id)
               foreground: root.foreground
               fontFamily: root.fontFamily
               onTriggered: root.activate(modelData.id)
+              onValueTapped: root.activate(modelData.id)
               onMinus: root.nudge(modelData.id, -1)
               onPlus: root.nudge(modelData.id, 1)
             }

@@ -16,6 +16,10 @@ LOCK_GRACE_SEC = 15
 # A stall or a sleep must not be billed as screen time.
 MAX_ELAPSED_SEC = 3
 
+# Drawn in the panel. No image files. Order is the parent-row cycle.
+PAL_SHAPES = ("pebble", "tile", "drop", "moon", "sprout", "star")
+PAL_COLORS = ("teal", "amber", "coral", "blue", "violet", "green")
+
 # High-precision nets. The local model judges context. A match blocks when
 # the child is younger than the age on the rule. 18 blocks every kid we allow.
 RULES = (
@@ -50,6 +54,8 @@ def default_config():
         "enforce_video": True,
         "judge": "youngest",
         "allowed_videos": [],
+        # Short pose changes on the kid pages. Missing means on.
+        "pal_motion": True,
     }
 
 
@@ -185,7 +191,14 @@ def add_kid(config, pin, name, age):
     kids = list(config.get("kids") or [])
     if len(kids) >= MAX_KIDS:
         raise CommandError("Eight kids is the limit")
-    kids.append({"id": slug(cleaned, [k["id"] for k in kids]), "name": cleaned, "age": years})
+    shape, color = next_pal(kids)
+    kids.append({
+        "id": slug(cleaned, [k["id"] for k in kids]),
+        "name": cleaned,
+        "age": years,
+        "shape": shape,
+        "color": color,
+    })
     config["kids"] = kids
     return config
 
@@ -217,6 +230,73 @@ def set_kid_age(config, pin, kid_id, age):
     return config
 
 
+def default_pal(kid_id):
+    """Stable shape and color for a kid who has never been given one."""
+    digest = hashlib.sha256(str(kid_id or "").encode()).digest()
+    return PAL_SHAPES[digest[0] % len(PAL_SHAPES)], PAL_COLORS[digest[1] % len(PAL_COLORS)]
+
+
+def pal_pair(kid):
+    kid = kid or {}
+    shape = str(kid.get("shape") or "")
+    color = str(kid.get("color") or "")
+    if shape in PAL_SHAPES and color in PAL_COLORS:
+        return shape, color
+    return default_pal(kid.get("id"))
+
+
+def next_pal(kids):
+    """First shape/color pair none of these kids is already using."""
+    used = {pal_pair(kid) for kid in kids or []}
+    for shape in PAL_SHAPES:
+        for color in PAL_COLORS:
+            if (shape, color) not in used:
+                return shape, color
+    count = len(kids or [])
+    return PAL_SHAPES[count % len(PAL_SHAPES)], PAL_COLORS[count % len(PAL_COLORS)]
+
+
+def _materialize_pal(kid):
+    shape, color = pal_pair(kid)
+    kid["shape"] = shape
+    kid["color"] = color
+    return shape, color
+
+
+def set_kid_pal(config, pin, kid_id, part, step=1):
+    """Cycle one kid's shape or color. Step is +1 or -1."""
+    require_pin(config, pin)
+    if part not in ("shape", "color"):
+        raise CommandError("Choose shape or color")
+    try:
+        delta = int(step)
+    except (TypeError, ValueError):
+        raise CommandError("Enter a number")
+    if delta == 0:
+        delta = 1
+    found = False
+    for kid in config.get("kids") or []:
+        if kid["id"] != kid_id:
+            continue
+        shape, color = _materialize_pal(kid)
+        if part == "shape":
+            index = PAL_SHAPES.index(shape)
+            kid["shape"] = PAL_SHAPES[(index + delta) % len(PAL_SHAPES)]
+        else:
+            index = PAL_COLORS.index(color)
+            kid["color"] = PAL_COLORS[(index + delta) % len(PAL_COLORS)]
+        found = True
+    if not found:
+        raise CommandError("That kid is not on the list")
+    return config
+
+
+def pal_motion_on(config):
+    if not isinstance(config, dict) or "pal_motion" not in config:
+        return True
+    return bool(config.get("pal_motion"))
+
+
 def set_number(config, pin, key, value, low, high):
     require_pin(config, pin)
     if key not in ("daily_minutes", "turn_minutes"):
@@ -233,7 +313,7 @@ def set_number(config, pin, key, value, low, high):
 
 def set_choice(config, pin, key, value):
     require_pin(config, pin)
-    if key in ("moderator", "enforce_time", "enforce_video"):
+    if key in ("moderator", "enforce_time", "enforce_video", "pal_motion"):
         config[key] = str(value).lower() in ("1", "true", "yes", "on")
         return config
     if key == "judge":
@@ -356,13 +436,27 @@ def decorate(config, state, now_epoch, counting):
     view["counting"] = counting
     view["armed"] = armed(config)
     view["pin_set"] = pin_is_set(config)
-    view["kids"] = [
-        {"id": k["id"], "name": k["name"], "age": int(k["age"])}
-        for k in (config.get("kids") or [])
-    ]
-    view["kid_count"] = len(view["kids"])
+    shown = []
+    for k in config.get("kids") or []:
+        shape, color = pal_pair(k)
+        shown.append({
+            "id": k["id"],
+            "name": k["name"],
+            "age": int(k["age"]),
+            "shape": shape,
+            "color": color,
+        })
+    view["kids"] = shown
+    view["kid_count"] = len(shown)
+    if kid:
+        active_shape, active_color = pal_pair(kid)
+    else:
+        active_shape, active_color = "", ""
     view["active_kid_name"] = kid["name"] if kid else ""
     view["active_kid_age"] = int(kid["age"]) if kid else None
+    view["active_kid_shape"] = active_shape
+    view["active_kid_color"] = active_color
+    view["pal_motion"] = pal_motion_on(config)
     view["judge_age"] = judge_age(config, state)
     view["judge"] = config.get("judge") or "youngest"
     view["daily_minutes"] = int(config.get("daily_minutes") or 0)

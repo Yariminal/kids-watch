@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "kids.watch",
+  "name": "Kids Watch",
+  "version": "1.0.0",
+  "author": "Yariminal",
+  "license": "MIT",
+  "description": "Screen time, turns between kids, and an on-laptop check of the YouTube video that is playing.",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "barWidget": "Panel.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Kids Watch",
+    "description": "Time left, whose turn it is, and whether the YouTube video that is playing fits the ages you entered.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd"
+  }
+}

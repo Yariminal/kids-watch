@@ -1,0 +1,677 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+Panel {
+  id: root
+  moduleName: "kids.watch"
+  ipcTarget: "kids.watch"
+  manageIpc: false
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  property string home: Quickshell.env("HOME")
+  readonly property string cli: home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py"
+  property var state: ({})
+  property double nowMs: Date.now()
+  property string page: ""
+  property string pinBuffer: ""
+  property string pinFirst: ""
+  property string pinMode: "create"
+  property string unlockedPin: ""
+  property double unlockedUntil: 0
+  property string notice: ""
+  property string kidName: ""
+  property int kidAge: 7
+  property int cursorIndex: 0
+  property var jobs: []
+  property var currentJob: null
+
+  readonly property bool parentOpen: unlockedPin !== "" && nowMs < unlockedUntil
+  readonly property bool daemonLive: Number(state.updated_at || 0) > 0 && (nowMs / 1000 - Number(state.updated_at)) < 8
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property int dayLeft: liveSeconds(state.remaining_day)
+  readonly property int turnLeft: liveSeconds(state.remaining_turn)
+  readonly property bool hasDay: state.remaining_day !== null && state.remaining_day !== undefined
+  readonly property bool hasTurn: state.remaining_turn !== null && state.remaining_turn !== undefined
+  readonly property int heroSeconds: {
+    if (!state.armed) return -1
+    if (hasDay && hasTurn) return Math.min(dayLeft, turnLeft)
+    if (hasDay) return dayLeft
+    if (hasTurn) return turnLeft
+    return -1
+  }
+  readonly property string barText: {
+    if (!state.armed || heroSeconds < 0) return ""
+    var minutes = Math.ceil(heroSeconds / 60)
+    if (minutes >= 60) return strings.t("bar.hours").arg(Commons.I18n.formatNumber(Math.floor(minutes / 60)))
+    return strings.t("bar.minutes").arg(Commons.I18n.formatNumber(minutes))
+  }
+  readonly property bool alert: state.over_day === true || !!(state.video && state.video.status === "blocked")
+  readonly property var actionItems: buildActions()
+  readonly property string heroTitle: {
+    if (!daemonLive && !state.pin_set) return strings.t("hero.starting")
+    if (!state.pin_set || !(state.kids && state.kids.length)) return strings.t("hero.setup")
+    if (state.over_day === true) return strings.t("hero.timeUp")
+    if (heroSeconds < 0) return strings.t("hero.noLimit")
+    return clockText(heroSeconds)
+  }
+  readonly property string heroSub: {
+    if (state.video && state.video.status === "checking") return strings.t("hero.checking")
+    if (state.kid_count > 1 && state.active_kid_name) return strings.t("hero.turn").arg(state.active_kid_name)
+    if (state.armed && hasDay) return strings.t("hero.dayLeft").arg(clockText(dayLeft))
+    if (!daemonLive) return strings.t("hero.starting")
+    return strings.t("hero.watching")
+  }
+  readonly property real budgetFraction: {
+    var left = hasTurn && (!hasDay || turnLeft < dayLeft) ? turnLeft : dayLeft
+    var budget = hasTurn && (!hasDay || turnLeft < dayLeft)
+      ? Number(state.turn_minutes || 0) * 60
+      : Number(state.daily_minutes || 0) * 60
+    if (!state.armed || budget <= 0) return 0
+    return Math.max(0, Math.min(1, left / budget))
+  }
+
+  function liveSeconds(base) {
+    if (base === null || base === undefined || base === "") return 0
+    var left = Number(base)
+    if (state.counting === true && daemonLive) {
+      var elapsed = nowMs / 1000 - Number(state.updated_at || 0)
+      if (elapsed > 0 && elapsed < 8) left -= elapsed
+    }
+    return Math.max(0, Math.floor(left))
+  }
+
+  function clockText(total) {
+    var sec = Math.max(0, Number(total) || 0)
+    var h = Math.floor(sec / 3600)
+    var m = Math.floor((sec % 3600) / 60)
+    var s = Math.floor(sec % 60)
+    function pair(n) {
+      return Commons.I18n.formatNumber(Math.floor(n / 10)) + Commons.I18n.formatNumber(n % 10)
+    }
+    if (h > 0) return Commons.I18n.formatNumber(h) + ":" + pair(m) + ":" + pair(s)
+    return pair(m) + ":" + pair(s)
+  }
+
+  function videoLine() {
+    var video = state.video || ({})
+    if (!video.id) return strings.t("video.none")
+    var title = String(video.title || video.id)
+    if (video.status === "checking") return strings.t("video.checking").arg(title)
+    if (video.status === "blocked") return strings.t("video.blocked").arg(String(video.reason || title))
+    if (video.status === "ok") return strings.t("video.ok").arg(String(video.reason || title))
+    return title
+  }
+
+  function minutesText(value) {
+    if (!value) return strings.t("parent.off")
+    return strings.t("parent.minutes").arg(Commons.I18n.formatNumber(value))
+  }
+
+  function buildActions() {
+    var items = []
+    var _page = page
+    var _open = parentOpen
+    var _state = state
+    if (_page === "pin") return items
+    if (_page === "parent") {
+      items.push({ id: "back", label: strings.t("action.back"), value: "" })
+      items.push({ id: "daily", label: strings.t("parent.daily"), value: minutesText(_state.daily_minutes), adjustable: true })
+      items.push({ id: "turn", label: strings.t("parent.turn"), value: minutesText(_state.turn_minutes), adjustable: true })
+      items.push({ id: "videos", label: strings.t("parent.videos"), value: _state.moderator ? "On" : "Off" })
+      items.push({ id: "lock", label: strings.t("parent.lock"), value: _state.enforce_time ? "On" : "Off" })
+      items.push({ id: "pause", label: strings.t("parent.pause"), value: _state.enforce_video ? "On" : "Off" })
+      items.push({ id: "judge", label: strings.t("parent.judge"), value: _state.judge === "active" ? strings.t("parent.active") : strings.t("parent.youngest") })
+      items.push({ id: "add-time", label: strings.t("action.addTime"), value: "" })
+      if (_state.video && _state.video.id) items.push({ id: "allow", label: strings.t("action.allow"), value: "" })
+      items.push({ id: "add-kid", label: strings.t("action.addKid"), value: "" })
+      var kids = _state.kids || []
+      for (var i = 0; i < kids.length; i++) {
+        items.push({
+          id: "age:" + kids[i].id,
+          label: String(kids[i].name || ""),
+          value: strings.t("parent.age").arg(Commons.I18n.formatNumber(kids[i].age)),
+          adjustable: true
+        })
+        items.push({ id: "remove:" + kids[i].id, label: strings.t("parent.remove").arg(String(kids[i].name || "")), value: "" })
+      }
+      items.push({ id: "lock-parent", label: strings.t("action.lockParent"), value: "" })
+      return items
+    }
+    if (!_state.pin_set) items.push({ id: "setpin", label: strings.t("action.setPin"), value: "" })
+    else items.push({ id: "parent", label: strings.t("action.parent"), value: "" })
+    if (_state.kid_count > 1) items.push({ id: "end", label: strings.t("action.done"), value: "" })
+    return items
+  }
+
+  function envPin(extra) {
+    var env = extra || ({})
+    if (unlockedPin !== "") env["KIDS_WATCH_PIN"] = unlockedPin
+    return env
+  }
+
+  function enqueue(args, env, kind) {
+    jobs.push({ args: args, env: env || ({}), kind: kind || "" })
+    pump()
+  }
+
+  function pump() {
+    if (cmd.running || jobs.length === 0) return
+    currentJob = jobs.shift()
+    cmd.environment = currentJob.env
+    cmd.command = ["python3", cli].concat(currentJob.args)
+    cmd.running = true
+  }
+
+  function flash(text) {
+    notice = text
+    noticeTimer.restart()
+  }
+
+  function rememberPin(pin) {
+    unlockedPin = pin
+    unlockedUntil = Date.now() + 180000
+    pinBuffer = ""
+    pinFirst = ""
+  }
+
+  function openPin(mode) {
+    pinMode = mode
+    pinBuffer = ""
+    if (mode !== "confirm") pinFirst = ""
+    page = "pin"
+    cursorIndex = 0
+  }
+
+  function submitPin() {
+    if (pinBuffer.length < 4) {
+      flash(strings.t("pin.short"))
+      return
+    }
+    if (pinMode === "create") {
+      pinFirst = pinBuffer
+      pinBuffer = ""
+      pinMode = "confirm"
+      return
+    }
+    if (pinMode === "confirm") {
+      if (pinBuffer !== pinFirst) {
+        flash(strings.t("pin.mismatch"))
+        pinBuffer = ""
+        pinFirst = ""
+        pinMode = "create"
+        return
+      }
+      var env = ({})
+      env["KIDS_WATCH_NEW_PIN"] = pinBuffer
+      if (unlockedPin !== "") env["KIDS_WATCH_PIN"] = unlockedPin
+      var created = pinBuffer
+      enqueue(["set-pin"], env, "set-pin")
+      pinFirst = created
+      return
+    }
+    var check = ({})
+    check["KIDS_WATCH_PIN"] = pinBuffer
+    pinFirst = pinBuffer
+    enqueue(["check-pin"], check, "check-pin")
+  }
+
+  function pushDigit(digit) {
+    if (page !== "pin" || pinBuffer.length >= 8) return
+    pinBuffer = pinBuffer + digit
+  }
+
+  function activate(id) {
+    if (id === "setpin") openPin("create")
+    else if (id === "parent") {
+      if (parentOpen) page = "parent"
+      else openPin("unlock")
+    } else if (id === "back") page = ""
+    else if (id === "end") enqueue(["end-turn"], ({}), "end-turn")
+    else if (id === "lock-parent") {
+      unlockedPin = ""
+      unlockedUntil = 0
+      page = ""
+    } else if (id === "add-time") enqueue(["add-time", "15"], envPin(), "add-time")
+    else if (id === "allow") enqueue(["allow-video"], envPin(), "allow")
+    else if (id === "videos") enqueue(["set-choice", "moderator", state.moderator ? "off" : "on"], envPin(), "choice")
+    else if (id === "lock") enqueue(["set-choice", "enforce_time", state.enforce_time ? "off" : "on"], envPin(), "choice")
+    else if (id === "pause") enqueue(["set-choice", "enforce_video", state.enforce_video ? "off" : "on"], envPin(), "choice")
+    else if (id === "judge") enqueue(["set-choice", "judge", state.judge === "active" ? "youngest" : "active"], envPin(), "choice")
+    else if (id === "add-kid") addKid()
+    else if (String(id).indexOf("remove:") === 0) enqueue(["remove-kid", String(id).substring(7)], envPin(), "remove")
+  }
+
+  function nudge(id, direction) {
+    if (id === "daily") {
+      var daily = Math.max(0, Math.min(600, Number(state.daily_minutes || 0) + direction * 15))
+      enqueue(["set-minutes", "daily_minutes", String(daily)], envPin(), "minutes")
+    } else if (id === "turn") {
+      var turn = Math.max(0, Math.min(180, Number(state.turn_minutes || 0) + direction * 5))
+      enqueue(["set-minutes", "turn_minutes", String(turn)], envPin(), "minutes")
+    } else if (String(id).indexOf("age:") === 0) {
+      var kidId = String(id).substring(4)
+      var age = 7
+      var kids = state.kids || []
+      for (var i = 0; i < kids.length; i++) if (kids[i].id === kidId) age = Number(kids[i].age)
+      age = Math.max(1, Math.min(17, age + direction))
+      enqueue(["set-age", kidId, String(age)], envPin(), "age")
+    }
+  }
+
+  function addKid() {
+    var name = kidName.replace(/^\s+|\s+$/g, "")
+    if (!name.length) return
+    enqueue(["add-kid", name, String(kidAge)], envPin(), "add-kid")
+    kidName = ""
+    nameField.text = ""
+  }
+
+  function moveCursor(dx, dy) {
+    if (page === "pin") return
+    if (dx !== 0 && actionItems.length) {
+      var item = actionItems[Math.max(0, Math.min(actionItems.length - 1, cursorIndex))]
+      if (item && item.adjustable) nudge(item.id, dx)
+      return
+    }
+    if (dy === 0 || !actionItems.length) return
+    cursorIndex = Math.max(0, Math.min(actionItems.length - 1, cursorIndex + dy))
+  }
+
+  function applyRaw(raw) {
+    try {
+      var parsed = JSON.parse(raw || "")
+      if (parsed && typeof parsed === "object") state = parsed
+    } catch (e) {}
+  }
+
+  function finishJob(code) {
+    var job = currentJob || ({})
+    var err = String(cmdErr.text || "").trim()
+    if (job.kind === "check-pin") {
+      if (code === 0) {
+        rememberPin(pinFirst)
+        page = "parent"
+      } else flash(strings.t("pin.wrong"))
+      pinBuffer = ""
+    } else if (job.kind === "set-pin") {
+      if (code === 0) {
+        rememberPin(pinFirst)
+        page = "parent"
+      } else flash(err || strings.t("error.command"))
+    } else if (code !== 0 && err) flash(err)
+    var out = String(cmdOut.text || "").trim()
+    if (code === 0 && out.charAt(0) === "{") applyRaw(out)
+    currentJob = null
+    pump()
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  onActionItemsChanged: if (cursorIndex >= actionItems.length) cursorIndex = 0
+
+  Timer {
+    interval: 1000
+    running: true
+    repeat: true
+    onTriggered: root.nowMs = Date.now()
+  }
+
+  Timer {
+    id: noticeTimer
+    interval: 2800
+    onTriggered: root.notice = ""
+  }
+
+  Timer {
+    interval: 2000
+    running: true
+    repeat: true
+    onTriggered: stateFile.reload()
+  }
+
+  FileView {
+    id: stateFile
+    path: root.home + "/.local/state/kids-watch/state.json"
+    watchChanges: true
+    printErrors: false
+    blockLoading: true
+    onLoaded: root.applyRaw(text())
+    onFileChanged: reload()
+  }
+
+  Process {
+    id: cmd
+    stdout: StdioCollector { id: cmdOut; waitForEnd: true }
+    stderr: StdioCollector { id: cmdErr; waitForEnd: true }
+    onExited: function(code) { root.finishJob(code) }
+  }
+
+  ShellIpc {
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "󰔛"
+    labelText: vertical ? "" : root.barText
+    slotSize: vertical ? Style.bar.iconSlot : Style.bar.iconSlot * 2
+    active: root.alert
+    tooltipText: strings.t("bar.tooltip")
+    onPressed: function(buttonCode) { root.toggle() }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(400))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(620))
+
+    content: PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      implicitHeight: column.implicitHeight
+      blocked: nameField.activeFocus
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onActivateRequested: {
+        if (root.page === "pin") root.submitPin()
+        else if (root.actionItems.length) root.activate(root.actionItems[root.cursorIndex].id)
+      }
+      onCloseRequested: {
+        if (root.page !== "") root.page = ""
+        else root.close()
+      }
+      onDeleteRequested: if (root.page === "pin" && root.pinBuffer.length) root.pinBuffer = root.pinBuffer.slice(0, -1)
+      onTextKey: function(text) {
+        if (root.page === "pin" && text >= "0" && text <= "9") root.pushDigit(text)
+      }
+
+      Flickable {
+        id: flick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+
+        Column {
+          id: column
+          width: flick.width
+          spacing: Style.space(12)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heroText.implicitHeight, heroTime.implicitHeight)
+
+            Column {
+              id: heroText
+              width: parent.width - heroTime.width - Style.space(10)
+              spacing: Style.space(2)
+              Text {
+                textFormat: Text.PlainText
+                text: root.page === "pin"
+                  ? (root.pinMode === "confirm" ? strings.t("pin.confirm") : root.pinMode === "unlock" ? strings.t("pin.unlock") : strings.t("pin.create"))
+                  : strings.t("bar.tooltip")
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                width: parent.width
+                elide: Text.ElideRight
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.heroSub.toUpperCase()
+                color: Qt.darker(root.foreground, 1.4)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.1
+                width: parent.width
+                elide: Text.ElideRight
+              }
+            }
+
+            Text {
+              id: heroTime
+              textFormat: Text.PlainText
+              text: root.heroTitle
+              color: root.alert ? root.urgent : root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.display
+              font.bold: true
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Item {
+            width: parent.width
+            implicitHeight: Style.space(8)
+            visible: root.page !== "pin" && root.state.armed === true
+
+            Rectangle {
+              anchors.fill: parent
+              radius: height / 2
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+            }
+            Rectangle {
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              height: parent.height
+              radius: height / 2
+              color: root.alert ? root.urgent : root.foreground
+              width: Math.max(height, parent.width * root.budgetFraction)
+            }
+          }
+
+          Text {
+            visible: root.page === ""
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            color: Qt.darker(root.foreground, 1.25)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            text: {
+              if (!root.state.pin_set) return strings.t("status.setupPin")
+              if (!(root.state.kids && root.state.kids.length)) return strings.t("status.setupKid")
+              if (root.state.over_day === true) return strings.t("status.timeUp")
+              if (root.state.video && root.state.video.status === "blocked") return strings.t("status.blocked")
+              return root.videoLine()
+            }
+          }
+
+          Text {
+            visible: root.page === "" && root.state.armed === true && Number(root.state.judge_age) > 0
+            width: parent.width
+            textFormat: Text.PlainText
+            color: Qt.darker(root.foreground, 1.45)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            text: strings.t("video.age").arg(Commons.I18n.formatNumber(root.state.judge_age || 0))
+          }
+
+          Text {
+            visible: root.notice !== ""
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.notice
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+          }
+
+          Column {
+            visible: root.page === "pin"
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.pinBuffer.length ? "●".repeat(root.pinBuffer.length) : " "
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.title
+              width: parent.width
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Grid {
+              columns: 3
+              columnSpacing: Style.space(6)
+              rowSpacing: Style.space(6)
+              width: parent.width
+
+              Repeater {
+                model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", strings.t("pin.ok")]
+                delegate: Rectangle {
+                  required property string modelData
+                  required property int index
+                  width: (parent.width - Style.space(12)) / 3
+                  height: Style.space(40)
+                  radius: Math.min(4, Style.cornerRadius)
+                  color: padHover.hovered ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
+
+                  HoverHandler { id: padHover; cursorShape: Qt.PointingHandCursor }
+                  TapHandler {
+                    onTapped: {
+                      if (modelData === "⌫") {
+                        if (root.pinBuffer.length) root.pinBuffer = root.pinBuffer.slice(0, -1)
+                      } else if (index === 11) root.submitPin()
+                      else root.pushDigit(modelData)
+                    }
+                  }
+
+                  Text {
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: modelData
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                  }
+                }
+              }
+            }
+          }
+
+          Column {
+            visible: root.page === "parent"
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              text: root.state.model_ready === false ? strings.t("parent.modelMissing") : strings.t("status.local")
+              color: Qt.darker(root.foreground, 1.35)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              TextField {
+                id: nameField
+                width: parent.width - ageBox.width - parent.spacing
+                placeholderText: strings.t("parent.name")
+                foreground: root.foreground
+                font.family: root.fontFamily
+                onTextChanged: root.kidName = text
+                onAccepted: root.addKid()
+              }
+
+              Text {
+                id: ageBox
+                textFormat: Text.PlainText
+                text: strings.t("parent.age").arg(Commons.I18n.formatNumber(root.kidAge))
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: root.kidAge = root.kidAge >= 17 ? 1 : root.kidAge + 1 }
+              }
+            }
+          }
+
+          Repeater {
+            model: root.page === "pin" ? [] : root.actionItems
+            delegate: ActionRow {
+              required property var modelData
+              required property int index
+              width: column.width
+              label: modelData.label
+              value: modelData.value || ""
+              adjustable: modelData.adjustable === true
+              selected: root.cursorIndex === index && root.page !== "pin"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onTriggered: root.activate(modelData.id)
+              onMinus: root.nudge(modelData.id, -1)
+              onPlus: root.nudge(modelData.id, 1)
+            }
+          }
+
+          Column {
+            visible: root.page === "parent" && !!(root.state.recent && root.state.recent.length)
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("recent.title").toUpperCase()
+              color: Qt.darker(root.foreground, 1.45)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 1.1
+            }
+
+            Repeater {
+              model: root.state.recent || []
+              delegate: Text {
+                required property var modelData
+                width: column.width
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: modelData.status === "blocked" ? root.urgent : Qt.darker(root.foreground, 1.25)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                text: (modelData.status === "blocked" ? "Paused: " : "Ok: ") + String(modelData.title || modelData.reason || "")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

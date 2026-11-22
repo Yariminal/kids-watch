@@ -1,0 +1,368 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+import watchlib
+
+# The daemon module is kids-watch.py, which is not an importable name.
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    "kids_watch", Path(__file__).with_name("kids-watch.py")
+)
+kids_watch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kids_watch)
+
+
+def at(hour, minute=0, day=22):
+    return datetime(2026, 11, day, hour, minute, 0)
+
+
+def armed_config():
+    config = watchlib.default_config()
+    config["pin"] = watchlib.hash_pin("1234")
+    config["kids"] = [
+        {"id": "sam", "name": "Sam", "age": 6},
+        {"id": "jo", "name": "Jo", "age": 10},
+    ]
+    config["daily_minutes"] = 90
+    config["turn_minutes"] = 30
+    return config
+
+
+class Rules(unittest.TestCase):
+    def test_counts_only_while_someone_is_here(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state, effects, counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 2
+        )
+        self.assertEqual(state["daily_used"], 2)
+        self.assertTrue(counting)
+        self.assertEqual(effects, [])
+
+        state, _effects, counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": True}, at(9), 2
+        )
+        self.assertEqual(state["daily_used"], 2)
+        self.assertFalse(counting)
+
+        state, _effects, counting = watchlib.apply_tick(
+            config, state, {"locked": True, "idle": False}, at(9), 2
+        )
+        self.assertEqual(state["daily_used"], 2)
+        self.assertFalse(counting)
+
+    def test_unknown_session_does_not_count_or_lock(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60
+        state, effects, counting = watchlib.apply_tick(config, state, None, at(9), 2)
+        self.assertEqual(state["daily_used"], 90 * 60)
+        self.assertFalse(counting)
+        self.assertEqual(effects, [])
+
+    def test_sleep_is_not_billed_as_screen_time(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 500
+        )
+        self.assertEqual(state["daily_used"], watchlib.MAX_ELAPSED_SEC)
+
+    def test_locks_when_the_day_runs_out_and_not_before_the_pin(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60 - 1
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(state["over_day"])
+        self.assertIn({"type": "lock"}, effects)
+        self.assertTrue(any(e["type"] == "notify" and e["critical"] for e in effects))
+
+        bare = watchlib.default_config()
+        bare["kids"] = config["kids"]
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60
+        _state, effects, _counting = watchlib.apply_tick(
+            bare, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertNotIn({"type": "lock"}, effects)
+
+        no_kids = armed_config()
+        no_kids["kids"] = []
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60
+        _state, effects, _counting = watchlib.apply_tick(
+            no_kids, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertNotIn({"type": "lock"}, effects)
+
+    def test_relock_waits_for_the_grace_and_a_turned_off_lock_stays_off(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60
+        state["over_day"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 3
+        )
+        self.assertNotIn({"type": "lock"}, effects)
+        self.assertEqual(state["lock_grace"], 3)
+
+        state["lock_grace"] = 14
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertIn({"type": "lock"}, effects)
+
+        config["enforce_time"] = False
+        state["lock_grace"] = 100
+        state["over_day"] = True
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 3
+        )
+        self.assertNotIn({"type": "lock"}, effects)
+
+    def test_turn_rotates_and_a_new_day_clears_the_clock(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["active_kid"] = "sam"
+        state["turn_used"] = 30 * 60 - 1
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["active_kid"], "jo")
+        self.assertEqual(state["turn_used"], 0)
+        self.assertTrue(any("Jo's turn" in e.get("body", "") for e in effects))
+
+        state["daily_used"] = 40
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9, day=23), 1
+        )
+        self.assertEqual(state["day"], "2026-11-23")
+        self.assertEqual(state["daily_used"], 1)
+        self.assertFalse(state["over_day"])
+
+    def test_warns_once_when_crossing_five_minutes(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["daily_used"] = 90 * 60 - 301
+        state["prev_day_remaining"] = 301
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any("5 minutes" in e.get("body", "") for e in effects))
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertFalse(any("5 minutes" in e.get("body", "") for e in effects))
+
+    def test_one_kid_has_no_turn_timer(self):
+        config = armed_config()
+        config["kids"] = [config["kids"][0]]
+        state = watchlib.default_state(at(9))
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 2
+        )
+        self.assertEqual(state["turn_used"], 0)
+        self.assertIsNone(watchlib.turn_remaining(config, state))
+
+    def test_blocked_video_pauses_only_while_it_plays(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium"
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Nope",
+            "status": "blocked",
+            "reason": "strong language",
+            "min_age": 18,
+            "by": "keyword",
+            "transcript": True,
+        }
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+
+        config["allowed_videos"] = ["abcdefghijk"]
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertNotIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+
+
+class Decisions(unittest.TestCase):
+    def test_keywords_block_obvious_text_and_leave_ordinary_words(self):
+        blocked = watchlib.keyword_verdict("what the fuck was that", 10)
+        self.assertIsNotNone(blocked)
+        self.assertFalse(blocked["ok"])
+        self.assertIsNone(watchlib.keyword_verdict("hello from Essex, a duck learns to count", 6))
+        self.assertIsNone(watchlib.keyword_verdict("the class counted seashells", 6))
+
+    def test_keyword_beats_a_lenient_model_and_a_parent_allow_beats_both(self):
+        config = armed_config()
+        verdict = watchlib.combine_verdict(
+            config, 6, "abcdefghijk", "Fun", "what the fuck",
+            {"ok": True, "min_age": 4, "reason": "cartoon"},
+        )
+        self.assertEqual(verdict["status"], "blocked")
+        self.assertEqual(verdict["by"], "keyword")
+
+        model_block = watchlib.combine_verdict(
+            config, 6, "abcdefghijk", "A cartoon", "a duck learns to count",
+            {"ok": False, "min_age": 14, "reason": "scary <img>"},
+        )
+        self.assertEqual(model_block["status"], "blocked")
+        self.assertNotIn("<", model_block["reason"])
+
+        config["allowed_videos"] = ["abcdefghijk"]
+        allowed = watchlib.combine_verdict(
+            config, 6, "abcdefghijk", "Fun", "what the fuck",
+            {"ok": False, "min_age": 18, "reason": "no"},
+        )
+        self.assertEqual(allowed["status"], "ok")
+        self.assertEqual(allowed["by"], "allow")
+
+    def test_model_min_age_blocks_even_when_ok_is_true(self):
+        config = armed_config()
+        verdict = watchlib.combine_verdict(
+            config, 6, "abcdefghijk", "Title", "a story",
+            {"ok": True, "min_age": 12, "reason": "romance"},
+        )
+        self.assertEqual(verdict["status"], "blocked")
+
+    def test_missing_model_does_not_block_a_clean_title(self):
+        config = armed_config()
+        verdict = watchlib.combine_verdict(config, 6, "abcdefghijk", "Counting ducks", "", None)
+        self.assertEqual(verdict["status"], "ok")
+        self.assertIn("title", verdict["reason"])
+
+    def test_youngest_age_is_the_default_judge(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        self.assertEqual(watchlib.judge_age(config, state), 6)
+        config["judge"] = "active"
+        state["active_kid"] = "jo"
+        self.assertEqual(watchlib.judge_age(config, state), 10)
+
+    def test_video_id_and_captions_and_playback_choice(self):
+        self.assertEqual(watchlib.parse_video_id("https://www.youtube.com/watch?v=XqZsoesa55w"), "XqZsoesa55w")
+        self.assertEqual(watchlib.parse_video_id("https://www.youtube.com/shorts/abcdefghijk"), "abcdefghijk")
+        self.assertEqual(watchlib.parse_video_id("https://youtu.be/abcdefghijk?t=3"), "abcdefghijk")
+        self.assertEqual(watchlib.parse_video_id("https://example.com"), "")
+        text = watchlib.parse_vtt(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello there\n\n"
+            "00:00:01.000 --> 00:00:02.000\nHello there\nA duck\n"
+        )
+        self.assertEqual(text, "Hello there A duck")
+
+        playing = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium", "status": "Playing",
+              "url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark"}],
+            {"class": "chromium", "title": "Something else"},
+            None,
+        )
+        self.assertEqual(playing["id"], "XqZsoesa55w")
+        self.assertTrue(playing["playing"])
+
+        history = watchlib.pick_video(
+            [],
+            {"class": "chromium", "title": "Baby Shark - YouTube — Chromium"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
+        )
+        self.assertEqual(history["id"], "XqZsoesa55w")
+        self.assertIsNone(watchlib.pick_video(
+            [],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark", "age_sec": 10},
+        ))
+
+    def test_chrome_time_and_markup_in_a_reason(self):
+        # 2026-01-01 00:00:00 UTC is a fixed chrome timestamp check via roundtrip.
+        unix = 1767225600
+        chrome = int((unix + watchlib.CHROME_EPOCH) * 1_000_000)
+        self.assertAlmostEqual(watchlib.chrome_age_seconds(chrome, unix + 12), 12, places=3)
+        parsed = watchlib.parse_model_json('noise {"ok": false, "min_age": 8, "reason": "fight"} tail')
+        self.assertEqual(parsed["reason"], "fight")
+        self.assertIsNone(watchlib.parse_model_json("not json"))
+        echoed = (
+            'prompt {"ok": true, "min_age": 3, "reason": "sample"} '
+            '{"ok": false, "min_age": 16, "reason": "blood"}'
+        )
+        parsed = watchlib.parse_model_json(echoed)
+        self.assertEqual(parsed["reason"], "blood")
+        self.assertFalse(parsed["ok"])
+        blocked = watchlib.parse_model_decision("using globbing pattern\nyes\n", 8)
+        self.assertFalse(blocked["ok"])
+        self.assertGreater(blocked["min_age"], 8)
+        allowed = watchlib.parse_model_decision("no\n", 8)
+        self.assertTrue(allowed["ok"])
+
+    def test_prompt_names_the_age_and_drops_markup(self):
+        prompt = watchlib.decision_prompt(6, "Sharks <img>", "one two")
+        self.assertIn("6", prompt)
+        self.assertNotIn("<", prompt)
+        self.assertNotIn("{", prompt)
+
+
+class ParentCommands(unittest.TestCase):
+    def test_pin_and_kids(self):
+        config = watchlib.default_config()
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.add_kid(config, "", "Sam", 6)
+        watchlib.set_pin(config, "", "1234")
+        self.assertTrue(watchlib.pin_ok("1234", config["pin"]))
+        self.assertFalse(watchlib.pin_ok("0000", config["pin"]))
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.set_pin(config, "0000", "5678")
+        watchlib.set_pin(config, "1234", "5678")
+        self.assertTrue(watchlib.pin_ok("5678", config["pin"]))
+        watchlib.add_kid(config, "5678", "Sam <b>", 6)
+        watchlib.add_kid(config, "5678", "Sam", 10)
+        self.assertEqual(config["kids"][0]["name"], "Sam b")
+        self.assertNotIn("<", config["kids"][0]["name"])
+        watchlib.add_kid(config, "5678", "Sam", 8)
+        self.assertEqual(config["kids"][2]["id"], "sam-2")
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.add_kid(config, "5678", "No", 40)
+        state = watchlib.default_state(at(9))
+        watchlib.add_time(config, state, "5678", 15)
+        self.assertEqual(state["bonus_sec"], 15 * 60)
+        view = watchlib.decorate(config, state, 100, True)
+        self.assertNotIn("hash", json.dumps(view))
+        self.assertEqual(view["kids"][0]["age"], 6)
+        self.assertTrue(view["armed"])
+
+    def test_commands_roundtrip_without_touching_the_real_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["KIDS_WATCH_HOME"] = tmp
+            os.environ["KIDS_WATCH_NEW_PIN"] = "1234"
+            os.environ["KIDS_WATCH_PIN"] = ""
+            store = kids_watch.Store(tmp)
+            code = kids_watch.dispatch(store, ["set-pin"])
+            self.assertEqual(code, 0)
+            os.environ["KIDS_WATCH_PIN"] = "1234"
+            code = kids_watch.dispatch(store, ["add-kid", "Sam", "6"])
+            self.assertEqual(code, 0)
+            code = kids_watch.dispatch(store, ["add-kid", "Jo", "10"])
+            self.assertEqual(code, 0)
+            code = kids_watch.dispatch(store, ["set-minutes", "daily_minutes", "45"])
+            self.assertEqual(code, 0)
+            view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+            self.assertEqual(view["daily_minutes"], 45)
+            self.assertEqual(view["kid_count"], 2)
+            self.assertNotIn("hash", json.dumps(view))
+            os.environ["KIDS_WATCH_PIN"] = "9999"
+            code = kids_watch.dispatch(store, ["add-time", "10"])
+            self.assertEqual(code, 1)
+            saved = json.loads(Path(tmp, ".config/kids-watch/config.json").read_text())
+            self.assertEqual(saved["daily_minutes"], 45)
+
+
+if __name__ == "__main__":
+    unittest.main()

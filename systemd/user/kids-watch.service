@@ -1,0 +1,11 @@
+[Unit]
+Description=Kids Watch screen time and video check
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py run
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

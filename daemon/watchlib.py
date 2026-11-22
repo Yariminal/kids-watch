@@ -16,9 +16,18 @@ LOCK_GRACE_SEC = 15
 # A stall or a sleep must not be billed as screen time.
 MAX_ELAPSED_SEC = 3
 
-# Drawn in the panel. No image files. Order is the parent-row cycle.
-PAL_SHAPES = ("pebble", "tile", "drop", "moon", "sprout", "star")
-PAL_COLORS = ("teal", "amber", "coral", "blue", "violet", "green")
+# Board-game pieces. Order is the parent-row cycle. No separate color.
+PAL_ITEMS = (
+    "pawn",
+    "football",
+    "baseball",
+    "basketball",
+    "car",
+    "unicorn",
+    "tractor",
+    "robot",
+    "doll",
+)
 
 # High-precision nets. The local model judges context. A match blocks when
 # the child is younger than the age on the rule. 18 blocks every kid we allow.
@@ -191,13 +200,11 @@ def add_kid(config, pin, name, age):
     kids = list(config.get("kids") or [])
     if len(kids) >= MAX_KIDS:
         raise CommandError("Eight kids is the limit")
-    shape, color = next_pal(kids)
     kids.append({
         "id": slug(cleaned, [k["id"] for k in kids]),
         "name": cleaned,
         "age": years,
-        "shape": shape,
-        "color": color,
+        "shape": next_pal(kids),
     })
     config["kids"] = kids
     return config
@@ -231,43 +238,33 @@ def set_kid_age(config, pin, kid_id, age):
 
 
 def default_pal(kid_id):
-    """Stable shape and color for a kid who has never been given one."""
+    """Stable piece for a kid who has never been given one."""
     digest = hashlib.sha256(str(kid_id or "").encode()).digest()
-    return PAL_SHAPES[digest[0] % len(PAL_SHAPES)], PAL_COLORS[digest[1] % len(PAL_COLORS)]
+    return PAL_ITEMS[digest[0] % len(PAL_ITEMS)]
 
 
-def pal_pair(kid):
+def pal_item(kid):
     kid = kid or {}
     shape = str(kid.get("shape") or "")
-    color = str(kid.get("color") or "")
-    if shape in PAL_SHAPES and color in PAL_COLORS:
-        return shape, color
+    if shape in PAL_ITEMS:
+        return shape
     return default_pal(kid.get("id"))
 
 
 def next_pal(kids):
-    """First shape/color pair none of these kids is already using."""
-    used = {pal_pair(kid) for kid in kids or []}
-    for shape in PAL_SHAPES:
-        for color in PAL_COLORS:
-            if (shape, color) not in used:
-                return shape, color
-    count = len(kids or [])
-    return PAL_SHAPES[count % len(PAL_SHAPES)], PAL_COLORS[count % len(PAL_COLORS)]
-
-
-def _materialize_pal(kid):
-    shape, color = pal_pair(kid)
-    kid["shape"] = shape
-    kid["color"] = color
-    return shape, color
+    """First piece none of these kids is already using."""
+    used = {pal_item(kid) for kid in kids or []}
+    for name in PAL_ITEMS:
+        if name not in used:
+            return name
+    return PAL_ITEMS[len(kids or []) % len(PAL_ITEMS)]
 
 
 def set_kid_pal(config, pin, kid_id, part, step=1):
-    """Cycle one kid's shape or color. Step is +1 or -1."""
+    """Cycle one kid's piece. Step is +1 or -1."""
     require_pin(config, pin)
-    if part not in ("shape", "color"):
-        raise CommandError("Choose shape or color")
+    if part != "shape":
+        raise CommandError("Choose a piece")
     try:
         delta = int(step)
     except (TypeError, ValueError):
@@ -278,13 +275,9 @@ def set_kid_pal(config, pin, kid_id, part, step=1):
     for kid in config.get("kids") or []:
         if kid["id"] != kid_id:
             continue
-        shape, color = _materialize_pal(kid)
-        if part == "shape":
-            index = PAL_SHAPES.index(shape)
-            kid["shape"] = PAL_SHAPES[(index + delta) % len(PAL_SHAPES)]
-        else:
-            index = PAL_COLORS.index(color)
-            kid["color"] = PAL_COLORS[(index + delta) % len(PAL_COLORS)]
+        current = pal_item(kid)
+        index = PAL_ITEMS.index(current)
+        kid["shape"] = PAL_ITEMS[(index + delta) % len(PAL_ITEMS)]
         found = True
     if not found:
         raise CommandError("That kid is not on the list")
@@ -438,24 +431,17 @@ def decorate(config, state, now_epoch, counting):
     view["pin_set"] = pin_is_set(config)
     shown = []
     for k in config.get("kids") or []:
-        shape, color = pal_pair(k)
         shown.append({
             "id": k["id"],
             "name": k["name"],
             "age": int(k["age"]),
-            "shape": shape,
-            "color": color,
+            "shape": pal_item(k),
         })
     view["kids"] = shown
     view["kid_count"] = len(shown)
-    if kid:
-        active_shape, active_color = pal_pair(kid)
-    else:
-        active_shape, active_color = "", ""
     view["active_kid_name"] = kid["name"] if kid else ""
     view["active_kid_age"] = int(kid["age"]) if kid else None
-    view["active_kid_shape"] = active_shape
-    view["active_kid_color"] = active_color
+    view["active_kid_shape"] = pal_item(kid) if kid else ""
     view["pal_motion"] = pal_motion_on(config)
     view["judge_age"] = judge_age(config, state)
     view["judge"] = config.get("judge") or "youngest"

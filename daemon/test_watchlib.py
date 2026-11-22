@@ -557,40 +557,36 @@ class Pal(unittest.TestCase):
         first = watchlib.default_pal("sam")
         again = watchlib.default_pal("sam")
         self.assertEqual(first, again)
-        self.assertIn(first[0], watchlib.PAL_SHAPES)
-        self.assertIn(first[1], watchlib.PAL_COLORS)
+        self.assertIn(first, watchlib.PAL_ITEMS)
+        self.assertEqual(len(watchlib.PAL_ITEMS), 9)
 
-    def test_new_kids_get_the_next_unused_pair(self):
+    def test_new_kids_get_the_next_unused_piece(self):
         config = watchlib.default_config()
         watchlib.set_pin(config, "", "1234")
         watchlib.add_kid(config, "1234", "Sam", 6)
         watchlib.add_kid(config, "1234", "Jo", 10)
-        first = (config["kids"][0]["shape"], config["kids"][0]["color"])
-        second = (config["kids"][1]["shape"], config["kids"][1]["color"])
-        self.assertEqual(first, ("pebble", "teal"))
-        self.assertEqual(second, ("pebble", "amber"))
-        self.assertNotEqual(first, second)
+        self.assertEqual(config["kids"][0]["shape"], "pawn")
+        self.assertEqual(config["kids"][1]["shape"], "football")
+        self.assertNotIn("color", config["kids"][0])
 
     def test_missing_pal_is_stable_until_a_parent_changes_it(self):
         config = watchlib.default_config()
         config["pin"] = watchlib.hash_pin("5678")
-        config["kids"] = [{"id": "sam", "name": "Sam", "age": 6}]
+        config["kids"] = [{"id": "sam", "name": "Sam", "age": 6, "shape": "pebble", "color": "teal"}]
         state = watchlib.default_state(at(9))
         view = watchlib.decorate(config, state, 100, True)
-        shape, color = watchlib.default_pal("sam")
+        shape = watchlib.default_pal("sam")
         self.assertEqual(view["kids"][0]["shape"], shape)
-        self.assertEqual(view["kids"][0]["color"], color)
+        self.assertNotIn("color", view["kids"][0])
         self.assertEqual(view["active_kid_shape"], shape)
-        self.assertEqual(view["active_kid_color"], color)
-        self.assertNotIn("shape", config["kids"][0])
+        self.assertEqual(config["kids"][0]["shape"], "pebble")
         self.assertNotIn("hash", json.dumps(view))
 
         watchlib.set_kid_pal(config, "5678", "sam", "shape", 1)
-        self.assertIn(config["kids"][0]["shape"], watchlib.PAL_SHAPES)
-        self.assertNotEqual(config["kids"][0]["shape"], shape)
-        self.assertEqual(config["kids"][0]["color"], color)
-        watchlib.set_kid_pal(config, "5678", "sam", "color", -1)
-        self.assertNotEqual(config["kids"][0]["color"], color)
+        nxt = watchlib.PAL_ITEMS[(watchlib.PAL_ITEMS.index(shape) + 1) % 9]
+        self.assertEqual(config["kids"][0]["shape"], nxt)
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.set_kid_pal(config, "5678", "sam", "color", 1)
         with self.assertRaises(watchlib.CommandError):
             watchlib.set_kid_pal(config, "0000", "sam", "shape", 1)
 
@@ -618,9 +614,9 @@ class Pal(unittest.TestCase):
             self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Sam", "6"]), 0)
             self.assertEqual(kids_watch.dispatch(store, ["set-pal", "sam", "shape", "-1"]), 0)
             view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
-            self.assertEqual(view["kids"][0]["shape"], "star")
-            self.assertEqual(view["kids"][0]["color"], "teal")
-            self.assertEqual(view["active_kid_shape"], "star")
+            self.assertEqual(view["kids"][0]["shape"], "doll")
+            self.assertNotIn("color", view["kids"][0])
+            self.assertEqual(view["active_kid_shape"], "doll")
             self.assertNotIn("hash", json.dumps(view))
 
 

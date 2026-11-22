@@ -92,25 +92,10 @@ Panel {
     return Math.max(0, Math.min(1, left / budget))
   }
   readonly property bool kidWatch: page === "" && state.armed === true
-  readonly property string activeShape: state.active_kid_shape || "pebble"
-  readonly property string activeInk: state.active_kid_color || "teal"
+  readonly property string activeShape: state.active_kid_shape || "pawn"
   readonly property bool palMotion: state.pal_motion !== false
   readonly property var loudItems: actionItems.filter(function(item) { return item && item.quiet === false })
   readonly property var quietItems: actionItems.filter(function(item) { return !item || item.quiet !== false })
-  readonly property string palPose: {
-    if (page === "games") {
-      var g = game || ({})
-      if (g.status === "try_again") return g.kind === "math" ? "think" : "still"
-      if (g.kind === "reading" && g.status === "listening") return "listen"
-      if (g.kind === "math" && g.status === "playing") return "think"
-      if (g.kind === "reading" && g.status === "playing") return "still"
-      return "watch"
-    }
-    if (state.over_day === true) return "asleep"
-    if (state.video && state.video.status === "blocked") return "frown"
-    if (state.video && state.video.status === "checking") return "glance"
-    return "watch"
-  }
 
   function liveSeconds(base) {
     if (base === null || base === undefined || base === "") return 0
@@ -150,12 +135,15 @@ Panel {
   }
 
   function palName(shape) {
-    if (shape === "tile") return strings.t("pal.tile")
-    if (shape === "drop") return strings.t("pal.drop")
-    if (shape === "moon") return strings.t("pal.moon")
-    if (shape === "sprout") return strings.t("pal.sprout")
-    if (shape === "star") return strings.t("pal.star")
-    return strings.t("pal.pebble")
+    if (shape === "football") return strings.t("pal.football")
+    if (shape === "baseball") return strings.t("pal.baseball")
+    if (shape === "basketball") return strings.t("pal.basketball")
+    if (shape === "car") return strings.t("pal.car")
+    if (shape === "unicorn") return strings.t("pal.unicorn")
+    if (shape === "tractor") return strings.t("pal.tractor")
+    if (shape === "robot") return strings.t("pal.robot")
+    if (shape === "doll") return strings.t("pal.doll")
+    return strings.t("pal.pawn")
   }
 
   function buildActions() {
@@ -208,8 +196,7 @@ Panel {
           label: strings.t("parent.pal"),
           value: palName(kids[i].shape),
           adjustable: true,
-          markShape: String(kids[i].shape || "pebble"),
-          markInk: String(kids[i].color || "teal")
+          markShape: String(kids[i].shape || "pawn")
         })
         items.push({ id: "remove:" + kids[i].id, label: strings.t("parent.remove").arg(String(kids[i].name || "")), value: "" })
       }
@@ -326,7 +313,6 @@ Panel {
     else if (id === "game-listen") enqueue(["game-listen", "12"], ({}), "game-listen")
     else if (id === "game-listening") return
     else if (id === "pal-motion") enqueue(["set-choice", "pal_motion", state.pal_motion === false ? "on" : "off"], envPin(), "choice")
-    else if (String(id).indexOf("pal:") === 0) enqueue(["set-pal", String(id).substring(4), "color", "1"], envPin(), "pal")
     else if (id === "end") enqueue(["end-turn"], ({}), "end-turn")
     else if (id === "lock-parent") {
       unlockedPin = ""
@@ -590,9 +576,7 @@ Panel {
                 width: Math.max(Style.space(56), Style.font.display + Style.font.body)
                 height: width
                 shape: root.activeShape
-                ink: root.activeInk
-                pose: root.palPose
-                motion: root.palMotion
+                motion: root.palMotion && root.kidWatch
                 hopToken: root.hopToken
                 waveToken: root.waveToken
                 shakeToken: root.shakeToken
@@ -742,9 +726,7 @@ Panel {
               width: readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
               height: width
               shape: root.activeShape
-              ink: root.activeInk
-              pose: root.palPose
-              motion: root.palMotion
+              motion: root.palMotion && root.page === "games"
               hopToken: root.hopToken
               waveToken: root.waveToken
               shakeToken: root.shakeToken
@@ -1016,7 +998,6 @@ Panel {
               value: modelData.value || ""
               adjustable: modelData.adjustable === true
               markShape: modelData.markShape || ""
-              markInk: modelData.markInk || ""
               selected: root.rowSelected(modelData.id)
               foreground: root.foreground
               fontFamily: root.fontFamily

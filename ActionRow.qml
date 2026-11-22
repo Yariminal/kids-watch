@@ -11,7 +11,6 @@ Rectangle {
   property bool selected: false
   property bool adjustable: false
   property string markShape: ""
-  property string markInk: ""
   property color foreground: Color.foreground
   property string fontFamily: Style.font.family
 
@@ -75,10 +74,7 @@ Rectangle {
       width: Style.space(22)
       height: width
       shape: row.markShape
-      ink: row.markInk
-      pose: "watch"
       motion: false
-      TapHandler { onTapped: row.valueTapped() }
     }
 
     Text {
@@ -88,12 +84,7 @@ Rectangle {
       font.family: row.fontFamily
       font.pixelSize: Style.font.body
 
-      TapHandler {
-        onTapped: {
-          if (row.markShape !== "") row.valueTapped()
-          else row.triggered()
-        }
-      }
+      TapHandler { onTapped: row.triggered() }
     }
 
     Text {

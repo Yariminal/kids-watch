@@ -11,6 +11,6 @@ Click the timer beside the clock.
 3. Screen time is one shared daily limit. With two or more kids, it is also split into turns.
 4. "Done for now" hands the laptop to the next kid. Adding time, changing ages, and allowing a video need the PIN.
 
-The video check reads the English captions of the YouTube video that is playing, then a small model on this computer answers yes or no for the age you entered. Captions come from YouTube, because the video is already streaming. The decision does not leave the laptop. A video with no captions is judged from its title. Obvious words are blocked even when the model is still thinking. A parent can allow a single video from the panel.
+A new YouTube video is paused as soon as it starts. The check reads its English captions, then a small model on this computer answers yes or no for the age you entered. If the video is ok, it continues. If it is not, it stays paused. Captions come from YouTube, because the video is already streaming. The decision does not leave the laptop. A video with no captions is judged from its title. Obvious words are blocked even when the model is still thinking. A parent can allow a single video from the panel.
 
 A forgotten PIN can be cleared by deleting `~/.config/kids-watch/config.json`. A kid who can open a terminal can also stop the background service. The panel is there so that does not have to be the normal way.

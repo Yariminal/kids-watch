@@ -67,6 +67,12 @@ def default_state(now):
         "playing": False,
         "player": "",
         "needs_check": False,
+        "held_id": "",
+        "held_player": "",
+        "live_player": "",
+        "live_playing": False,
+        "live_title": "",
+        "decisions": {},
         "video": _empty_video(),
         "recent": [],
     }
@@ -430,16 +436,45 @@ def apply_tick(config, state, signals, now, elapsed):
     ))
 
     video = state.get("video") or _empty_video()
-    if (
-        is_armed
-        and config.get("moderator")
-        and config.get("enforce_video")
-        and video.get("status") == "blocked"
-        and state.get("playing")
-        and video.get("id")
-        and video["id"] not in (config.get("allowed_videos") or [])
-    ):
-        effects.append({"type": "pause", "player": state.get("player") or ""})
+    video_id = video.get("id") or ""
+    allowed = video_id in (config.get("allowed_videos") or [])
+    status = video.get("status")
+    live_title = state.get("live_title") or ""
+    video_title = video.get("title") or ""
+    same_title = _same_title(video_title, live_title)
+    # Hold a new video until the check finishes, and keep a blocked one paused.
+    # A browser that just started playing is held even before its page is known.
+    can_enforce = is_armed and config.get("moderator") and config.get("enforce_video")
+    identified_hold = video_id and not allowed and status in ("checking", "blocked") and same_title
+    # An allowed or already-ok video keeps playing. Anything else that just
+    # started, including a video whose page is not known yet, is held.
+    playing_known_ok = (status == "ok" or allowed) and bool(video_id) and same_title
+    unknown_hold = bool(state.get("live_playing")) and not playing_known_ok
+    should_hold = can_enforce and (identified_hold or unknown_hold)
+    if should_hold and (state.get("playing") or state.get("live_playing")):
+        target = state.get("player") or state.get("live_player") or ""
+        effects.append({"type": "pause", "player": target})
+        if state.get("live_player"):
+            state["held_player"] = state["live_player"]
+        elif target:
+            state["held_player"] = target
+        if status == "checking" and video_id and state.get("held_id") != video_id:
+            effects.append({
+                "type": "notify",
+                "title": "Checking this video",
+                "body": "It stays paused until Kids Watch decides.",
+                "critical": False,
+            })
+            state["held_id"] = video_id
+    elif status == "ok" and video_id and _safe_to_resume(state, video):
+        effects.append({"type": "play", "player": state.get("player") or state.get("held_player") or ""})
+        state["held_id"] = ""
+        state["held_player"] = ""
+    if status == "blocked":
+        state["held_id"] = ""
+        state["held_player"] = ""
+    elif state.get("held_id") and state.get("held_id") != video_id:
+        state["held_id"] = ""
 
     counting_now = bool(is_armed and known and not locked and not idle and not over_now)
     return state, effects, counting_now
@@ -561,6 +596,51 @@ def apply_verdict(state, video_id, verdict):
     return state
 
 
+def remember_decision(state, video_id, verdict, age):
+    """Remember a verdict so the same video is not checked, or paused, twice."""
+    if not video_id or age is None or not isinstance(verdict, dict):
+        return state
+    decisions = dict(state.get("decisions") or {})
+    decisions[video_id] = {
+        "status": verdict.get("status") or "",
+        "reason": verdict.get("reason") or "",
+        "min_age": verdict.get("min_age"),
+        "by": verdict.get("by") or "",
+        "age": int(age),
+    }
+    while len(decisions) > 40:
+        decisions.pop(next(iter(decisions)))
+    state["decisions"] = decisions
+    return state
+
+
+def reuse_decision(state, age, allowed):
+    """Apply a saved verdict, or a parent's allow, before a new check starts."""
+    video = state.get("video") or _empty_video()
+    video_id = video.get("id") or ""
+    if not video_id or video.get("status") != "checking":
+        return state
+    if video_id in (allowed or []):
+        video["status"] = "ok"
+        video["reason"] = "A parent allowed this video"
+        video["by"] = "allow"
+        state["video"] = video
+        state["needs_check"] = False
+        return state
+    saved = (state.get("decisions") or {}).get(video_id)
+    if not isinstance(saved, dict) or saved.get("age") != age:
+        return state
+    if saved.get("status") not in ("ok", "blocked"):
+        return state
+    video["status"] = saved["status"]
+    video["reason"] = saved.get("reason") or ""
+    video["min_age"] = saved.get("min_age")
+    video["by"] = saved.get("by") or ""
+    state["video"] = video
+    state["needs_check"] = False
+    return state
+
+
 def _year_phrase(age):
     years = int(age)
     # "an" before the vowel sounds eight, eleven, and eighteen.
@@ -678,23 +758,131 @@ def pick_video(players, window, history):
                     "player": player.get("player") or "",
                     "playing": is_playing,
                 }
-    if not _window_is_youtube(window):
+    # Chromium reports a title and no page address. The latest YouTube visit
+    # supplies the id when that title matches, even if the window is not focused
+    # and the visit is older than a few minutes. The player title is what proves
+    # the tab is still that video.
+    remembered = _history_video(history, max_age=6 * 3600)
+    if remembered:
+        player_name, is_playing = _title_matched_player(players, None, history)
+        if player_name:
+            remembered["player"] = player_name
+            remembered["playing"] = is_playing
+            return remembered
+        # A titled browser player that is not this history visit is a different
+        # video. Wait until the visit catches up instead of checking the old id.
+        if any(str(player.get("title") or "").strip() and _is_browser_bus(player.get("player")) for player in players or []):
+            return None
+    fresh = _history_video(history, max_age=180)
+    if not _window_is_youtube(window) or not fresh:
         return None
+    if history["age_sec"] > 30 and not _titles_match(window.get("title") or "", history.get("title") or ""):
+        return None
+    player_name, is_playing = _browser_player(players, window, history)
+    fresh["player"] = player_name
+    fresh["playing"] = is_playing
+    return fresh
+
+
+def playing_browser(players):
+    """The browser bus that is currently playing, if there is one."""
+    found = None
+    for player in players or []:
+        if not _is_browser_bus(player.get("player")):
+            continue
+        if str(player.get("status") or "").lower() != "playing":
+            continue
+        if found is not None:
+            return found
+        found = {"player": str(player.get("player") or ""), "title": str(player.get("title") or "")}
+    return found
+
+
+def _history_video(history, max_age=180):
     if not history or not history.get("url"):
         return None
-    if history.get("age_sec") is None or history["age_sec"] > 180:
+    if history.get("age_sec") is None or history["age_sec"] > max_age:
         return None
     video_id = parse_video_id(history["url"])
     if not video_id:
         return None
-    if history["age_sec"] > 30 and not _titles_match(window.get("title") or "", history.get("title") or ""):
-        return None
     return {
         "id": video_id,
-        "title": history.get("title") or window.get("title") or "",
+        "title": history.get("title") or "",
         "player": "",
         "playing": True,
     }
+
+
+def _is_browser_bus(name):
+    lowered = str(name or "").lower()
+    return any(token in lowered for token in ("chromium", "chrome", "brave", "firefox", "floorp"))
+
+
+def _same_title(left, right):
+    if not left or not right:
+        return True
+    return _titles_match(left, right) or _titles_match(right, left)
+
+
+def _safe_to_resume(state, video):
+    """Resume only a video this daemon paused, and only if it is still that video."""
+    video_id = (video or {}).get("id") or ""
+    live_title = state.get("live_title") or ""
+    video_title = (video or {}).get("title") or ""
+    if live_title and video_title and not _same_title(video_title, live_title):
+        return False
+    if state.get("held_id") == video_id and video_id:
+        return True
+    held_player = state.get("held_player") or ""
+    current = state.get("player") or state.get("live_player") or ""
+    return bool(held_player) and held_player == current and bool(live_title) and _same_title(video_title, live_title)
+
+
+def _title_matched_player(players, window, history):
+    """A browser player whose title matches the page. No guessing."""
+    titles = []
+    if window:
+        titles.append(str(window.get("title") or ""))
+    if history:
+        titles.append(str(history.get("title") or ""))
+    for player in players or []:
+        if not _is_browser_bus(player.get("player")):
+            continue
+        media_title = str(player.get("title") or "")
+        if media_title and any(_titles_match(title, media_title) for title in titles):
+            return str(player.get("player") or ""), str(player.get("status") or "").lower() == "playing"
+    return "", False
+
+
+def _browser_player(players, window, history):
+    """Return (player name, is_playing) for the browser tab that has this video."""
+    candidates = []
+    for player in players or []:
+        if _is_browser_bus(player.get("player")):
+            candidates.append(player)
+    if not candidates:
+        return "", True
+    titles = []
+    if window:
+        titles.append(str(window.get("title") or ""))
+    if history:
+        titles.append(str(history.get("title") or ""))
+    chosen = None
+    for player in candidates:
+        media_title = str(player.get("title") or "")
+        if media_title and any(_titles_match(title, media_title) for title in titles):
+            chosen = player
+            break
+    if chosen is None:
+        playing = [p for p in candidates if str(p.get("status") or "").lower() == "playing"]
+        if len(playing) == 1:
+            chosen = playing[0]
+        elif len(candidates) == 1:
+            chosen = candidates[0]
+    if chosen is None:
+        return "", True
+    return str(chosen.get("player") or ""), str(chosen.get("status") or "").lower() == "playing"
 
 
 def _window_is_youtube(window):

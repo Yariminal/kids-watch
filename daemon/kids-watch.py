@@ -133,6 +133,8 @@ def run_effects(effects):
             lock_session()
         elif kind == "pause":
             pause_player(effect.get("player") or "")
+        elif kind == "play":
+            play_player(effect.get("player") or "")
 
 
 def notify(title, body, critical=False):
@@ -148,14 +150,41 @@ def lock_session():
     subprocess.run(["loginctl", "lock-session"], timeout=5, check=False)
 
 
-def pause_player(player):
-    if not player.startswith("org.mpris."):
+def _media_call(player, method):
+    if not str(player).startswith("org.mpris."):
         return
     subprocess.run(
         ["busctl", "--user", "call", player, "/org/mpris/MediaPlayer2",
-         "org.mpris.MediaPlayer2.Player", "Pause"],
+         "org.mpris.MediaPlayer2.Player", method],
         timeout=3, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+
+
+def _browser_buses():
+    try:
+        listing = subprocess.check_output(["busctl", "--user", "list"], timeout=2, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = []
+    for line in listing.splitlines():
+        name = line.split()[0] if line.split() else ""
+        lowered = name.lower()
+        if name.startswith("org.mpris.MediaPlayer2.") and any(
+            browser in lowered for browser in ("chromium", "chrome", "brave", "firefox", "floorp")
+        ):
+            names.append(name)
+    return names
+
+
+def pause_player(player):
+    # Chromium is the player even when the page address was missing.
+    targets = [player] if str(player).startswith("org.mpris.") else _browser_buses()
+    for name in targets:
+        _media_call(name, "Pause")
+
+
+def play_player(player):
+    _media_call(player, "Play")
 
 
 def session_signals():
@@ -384,6 +413,9 @@ def run_daemon(store):
     last_tick = time.monotonic()
     carried = 0.0
     cached_video = None
+    hold_check = False
+    last_signature = None
+    pending_since = 0
     store.log({"event": "start", "model": bool(model_binary() and store.model_path.is_file())})
 
     while not stop["flag"]:
@@ -396,12 +428,32 @@ def run_daemon(store):
         elapsed = int(carried)
         carried -= elapsed
         signals = session_signals()
-        if now_mono - last_video >= VIDEO_EVERY:
-            cached_video = detect_video()
+        # The player list is cheap. A new title or a press of play is noticed
+        # on this tick. History is read then, and again each second until the
+        # page is known, so the pause lands before the video gets going.
+        players_now = mpris_players()
+        signature = tuple(
+            (p.get("player") or "", str(p.get("status") or "").lower(), p.get("title") or "")
+            for p in players_now
+        )
+        live = watchlib.playing_browser(players_now)
+        browser_playing = live is not None
+        if (
+            hold_check
+            or signature != last_signature
+            or (pending_since and now_mono - pending_since < 15)
+            or now_mono - last_video >= VIDEO_EVERY
+        ):
+            cached_video = watchlib.pick_video(players_now, active_window(), latest_history())
             last_video = now_mono
+            last_signature = signature
+            if browser_playing and not (cached_video and cached_video.get("id")):
+                pending_since = pending_since or now_mono
+            else:
+                pending_since = 0
         now = datetime.now()
 
-        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now):
+        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now, live=live):
             state["model_ready"] = bool(model_binary() and store.model_path.is_file())
             moderate = (
                 bool(config.get("moderator"))
@@ -409,11 +461,19 @@ def run_daemon(store):
                 and watchlib.judge_age(config, state) is not None
             )
             state = watchlib.note_playback(state, video, moderate)
+            state["live_player"] = live["player"] if live else ""
+            state["live_playing"] = bool(live)
+            state["live_title"] = live["title"] if live else ""
+            if moderate:
+                state = watchlib.reuse_decision(
+                    state, watchlib.judge_age(config, state), config.get("allowed_videos") or []
+                )
             state, effects, counting = watchlib.apply_tick(config, state, signals, now, elapsed)
             return config, state, effects, counting
 
         _config, state, effects, _view = store.update(mutate)
         run_effects(effects)
+        hold_check = (state.get("video") or {}).get("status") in ("checking", "blocked")
 
         if job is not None and not job["thread"].is_alive():
             finished = job
@@ -424,6 +484,9 @@ def run_daemon(store):
 
                 def apply(config, state, video_id=video_id, verdict=verdict):
                     state = watchlib.apply_verdict(state, video_id, verdict)
+                    state = watchlib.remember_decision(
+                        state, video_id, verdict, watchlib.judge_age(config, state)
+                    )
                     out = []
                     if verdict.get("status") == "blocked" and config.get("enforce_video"):
                         out.append({
@@ -467,6 +530,9 @@ def run_daemon(store):
                         if video_id in (config.get("allowed_videos") or []):
                             return config, state, [], still_counting(config, state)
                         state = watchlib.apply_verdict(state, video_id, verdict)
+                        state = watchlib.remember_decision(
+                            state, video_id, verdict, watchlib.judge_age(config, state)
+                        )
                         out = []
                         if config.get("enforce_video"):
                             out.append({
@@ -557,13 +623,17 @@ def dispatch(store, args):
             video_id = args[1] if len(args) > 1 else (state.get("video") or {}).get("id")
             watchlib.allow_video(config, _pin(), video_id)
             if (state.get("video") or {}).get("id") == video_id:
-                state = watchlib.apply_verdict(state, video_id, {
+                allowed_verdict = {
                     "status": "ok",
                     "reason": "A parent allowed this video",
                     "min_age": 0,
                     "by": "allow",
                     "transcript": (state.get("video") or {}).get("transcript"),
-                })
+                }
+                state = watchlib.apply_verdict(state, video_id, allowed_verdict)
+                state = watchlib.remember_decision(
+                    state, video_id, allowed_verdict, watchlib.judge_age(config, state)
+                )
         elif cmd == "end-turn":
             before = state.get("active_kid")
             state = watchlib.end_turn(config, state)

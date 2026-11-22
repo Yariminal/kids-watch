@@ -189,7 +189,29 @@ class Rules(unittest.TestCase):
         )
         self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
 
+        state["video"]["status"] = "checking"
+        state["held_id"] = ""
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["held_id"], "abcdefghijk")
+        self.assertTrue(any(e.get("type") == "pause" for e in effects))
+        self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertFalse(any(e.get("title") == "Checking this video" for e in effects))
+
+        state["video"]["status"] = "ok"
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+        self.assertEqual(_state["held_id"], "")
+
         config["allowed_videos"] = ["abcdefghijk"]
+        state["video"]["status"] = "blocked"
+        state["held_id"] = ""
         _state, effects, _counting = watchlib.apply_tick(
             config, state, {"locked": False, "idle": False}, at(9), 1
         )
@@ -276,11 +298,87 @@ class Decisions(unittest.TestCase):
             {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
         )
         self.assertEqual(history["id"], "XqZsoesa55w")
+        attached = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Playing",
+              "url": "", "title": "Baby Shark"}],
+            {"class": "chromium", "title": "(9) Baby Shark - YouTube - Chromium"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
+        )
+        self.assertEqual(attached["player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertTrue(attached["playing"])
+        paused_pick = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Paused",
+              "url": "", "title": "Baby Shark"}],
+            {"class": "chromium", "title": "Baby Shark - YouTube - Chromium"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
+        )
+        self.assertFalse(paused_pick["playing"])
         self.assertIsNone(watchlib.pick_video(
             [],
             {"class": "foot", "title": "terminal"},
             {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark", "age_sec": 10},
         ))
+        # The YouTube window is not focused. The player title still matches the visit.
+        unfocused = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Playing",
+              "url": "", "title": "Baby Shark"}],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
+        )
+        self.assertEqual(unfocused["id"], "XqZsoesa55w")
+        self.assertEqual(unfocused["player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertTrue(unfocused["playing"])
+        stayed_open = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Paused",
+              "url": "", "title": "Baby Shark"}],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 1000},
+        )
+        self.assertEqual(stayed_open["id"], "XqZsoesa55w")
+        self.assertEqual(stayed_open["player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertFalse(stayed_open["playing"])
+        self.assertIsNone(watchlib.pick_video(
+            [],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 1000},
+        ))
+        # A different title must not borrow the previous visit's id.
+        self.assertIsNone(watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Playing",
+              "url": "", "title": "Volcano lesson"}],
+            {"class": "chromium", "title": "(9) Volcano lesson - YouTube - Chromium"},
+            {"url": "https://www.youtube.com/watch?v=XqZsoesa55w", "title": "Baby Shark - YouTube", "age_sec": 10},
+        ))
+
+    def test_a_new_video_is_paused_before_its_page_is_known(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Baby Shark - YouTube",
+            "status": "ok",
+            "reason": "Ok for this age",
+            "min_age": 3,
+            "by": "model",
+            "transcript": True,
+        }
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_playing"] = True
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_title"] = "Baby Shark"
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertFalse(any(e.get("type") == "pause" for e in effects))
+        self.assertFalse(any(e.get("type") == "play" for e in effects))
+        state["live_title"] = "Volcano lesson"
+        _state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium.instance1"}, effects)
+        self.assertEqual(_state["held_player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertFalse(any(e.get("type") == "play" for e in effects))
 
     def test_chrome_time_and_markup_in_a_reason(self):
         # 2026-01-01 00:00:00 UTC is a fixed chrome timestamp check via roundtrip.

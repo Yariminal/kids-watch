@@ -59,6 +59,9 @@ def default_state(now):
         "daily_used": 0,
         "turn_used": 0,
         "bonus_sec": 0,
+        # Kid-earned watch time from learning games. Separate from parent
+        # bonus_sec and from the video-check wait — still extends the day budget.
+        "earned_sec": 0,
         "active_kid": "",
         "over_day": False,
         "lock_grace": 0,
@@ -75,6 +78,7 @@ def default_state(now):
         "decisions": {},
         "video": _empty_video(),
         "recent": [],
+        "game": _empty_game(),
     }
 
 
@@ -87,6 +91,20 @@ def _empty_video():
         "min_age": None,
         "by": "",
         "transcript": False,
+    }
+
+
+def _empty_game():
+    return {
+        "kind": "",
+        "prompt": "",
+        "hint": "",
+        "reward_sec": 0,
+        "status": "idle",
+        "message": "",
+        "input": "",
+        "secret": {},
+        "age": 7,
     }
 
 
@@ -290,7 +308,11 @@ def day_budget(config, state):
     minutes = int(config.get("daily_minutes") or 0)
     if minutes <= 0:
         return None
-    return minutes * 60 + int(state.get("bonus_sec") or 0)
+    return (
+        minutes * 60
+        + int(state.get("bonus_sec") or 0)
+        + int(state.get("earned_sec") or 0)
+    )
 
 
 def day_remaining(config, state):
@@ -351,7 +373,78 @@ def decorate(config, state, now_epoch, counting):
     view["remaining_day"] = day_remaining(config, state)
     view["remaining_turn"] = turn_remaining(config, state)
     view["over_day"] = bool(state.get("over_day"))
+    view["bonus_sec"] = int(state.get("bonus_sec") or 0)
+    view["earned_sec"] = int(state.get("earned_sec") or 0)
+    view["game"] = public_game(state.get("game"))
+    view["game_kinds"] = game_kinds_public()
     return view
+
+
+def public_game(game):
+    """Strip the answer/secret before the panel reads state.json."""
+    raw = game if isinstance(game, dict) else _empty_game()
+    return {
+        "kind": str(raw.get("kind") or ""),
+        "prompt": str(raw.get("prompt") or ""),
+        "hint": str(raw.get("hint") or ""),
+        "reward_sec": int(raw.get("reward_sec") or 0),
+        "status": str(raw.get("status") or "idle"),
+        "message": str(raw.get("message") or ""),
+        "input": str(raw.get("input") or ""),
+        "age": int(raw.get("age") or 7),
+    }
+
+
+def game_kinds_public():
+    try:
+        from games import kinds
+        return kinds()
+    except Exception:
+        return [
+            {"kind": "math", "label": "Math", "description": "Quick number questions"},
+            {"kind": "reading", "label": "Reading", "description": "Read a short story out loud"},
+        ]
+
+
+def session_from_game(game):
+    """Rebuild a PuzzleSession from internal game state."""
+    from games.base import PuzzleSession
+    raw = game if isinstance(game, dict) else {}
+    if not raw.get("kind"):
+        return None
+    return PuzzleSession(
+        kind=str(raw["kind"]),
+        prompt=str(raw.get("prompt") or ""),
+        secret=dict(raw.get("secret") or {}),
+        reward_sec=int(raw.get("reward_sec") or 60),
+        hint=str(raw.get("hint") or ""),
+        age=int(raw.get("age") or 7),
+    )
+
+
+def store_game_session(state, session, status="playing", message=""):
+    from games.base import public_view
+    view = public_view(session, status=status, message=message)
+    state["game"] = {
+        **view,
+        "secret": dict(session.secret),
+        "age": int(session.age),
+    }
+    return state
+
+
+def clear_game(state, message=""):
+    state["game"] = _empty_game()
+    if message:
+        state["game"]["message"] = message
+        state["game"]["status"] = "idle"
+    return state
+
+
+def apply_game_reward(state, reward_sec):
+    """Bank earned seconds. Returns how many were actually added."""
+    from games.earn import add_earned
+    return add_earned(state, reward_sec)
 
 
 def apply_tick(config, state, signals, now, elapsed):
@@ -364,10 +457,12 @@ def apply_tick(config, state, signals, now, elapsed):
         state["daily_used"] = 0
         state["turn_used"] = 0
         state["bonus_sec"] = 0
+        state["earned_sec"] = 0
         state["over_day"] = False
         state["lock_grace"] = 0
         state["prev_day_remaining"] = None
         state["prev_turn_remaining"] = None
+        state["game"] = _empty_game()
 
     _ensure_kid(config, state)
     is_armed = armed(config)

@@ -13,4 +13,6 @@ Click the timer beside the clock.
 
 A new YouTube video is paused as soon as it starts. The check reads its English captions, then a small model on this computer answers yes or no for the age you entered. If the video is ok, it continues. If it is not, it stays paused. Captions come from YouTube, because the video is already streaming. The decision does not leave the laptop. A video with no captions is judged from its title. Obvious words are blocked even when the model is still thinking. A parent can allow a single video from the panel.
 
+While a video is checking, or any time from Learning games, a kid can play short math or reading rounds. Finishing a round adds time to a separate earned-watch counter (not the parent bonus, and not the wait itself). That earned time extends the daily allowance, up to 30 minutes per day. Reading aloud uses Whisper when `whisper` / `whisper-cli` is on the PATH (or the `whisper` Python module); scoring is forgiving for accents and partial matches.
+
 A forgotten PIN can be cleared by deleting `~/.config/kids-watch/config.json`. A kid who can open a terminal can also stop the background service. The panel is there so that does not have to be the normal way.

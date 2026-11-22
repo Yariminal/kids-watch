@@ -462,5 +462,95 @@ class ParentCommands(unittest.TestCase):
             self.assertEqual(saved["daily_minutes"], 45)
 
 
+class LearningGames(unittest.TestCase):
+    def test_earned_time_is_separate_from_parent_bonus_and_extends_the_day(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        self.assertEqual(state["earned_sec"], 0)
+        self.assertEqual(state["bonus_sec"], 0)
+        granted = watchlib.apply_game_reward(state, 90)
+        self.assertEqual(granted, 90)
+        self.assertEqual(state["earned_sec"], 90)
+        self.assertEqual(state["bonus_sec"], 0)
+        watchlib.add_time(config, state, "1234", 15)
+        self.assertEqual(state["bonus_sec"], 15 * 60)
+        budget = watchlib.day_budget(config, state)
+        self.assertEqual(budget, 90 * 60 + 15 * 60 + 90)
+        view = watchlib.decorate(config, state, 100, False)
+        self.assertEqual(view["earned_sec"], 90)
+        self.assertNotIn("secret", json.dumps(view["game"]))
+
+    def test_earned_cap_and_new_day_reset(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["earned_sec"] = 30 * 60 - 10
+        granted = watchlib.apply_game_reward(state, 60)
+        self.assertEqual(granted, 10)
+        self.assertEqual(state["earned_sec"], 30 * 60)
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9, day=23), 1
+        )
+        self.assertEqual(state["earned_sec"], 0)
+
+    def test_math_and_reading_registry_and_forgiving_score(self):
+        from games import kinds, start, check
+        from games.scoring import reading_score
+
+        labels = {item["kind"] for item in kinds()}
+        self.assertEqual(labels, {"math", "reading"})
+        session = start("math", 6)
+        self.assertEqual(session.kind, "math")
+        self.assertTrue(session.prompt)
+        wrong = check(session, {"answer": "99999"})
+        self.assertFalse(wrong["ok"])
+        right = check(session, {"answer": session.secret["answer"]})
+        self.assertTrue(right["ok"])
+
+        soft = reading_score(
+            "Sam found a shiny shell by the blue sea and put it in a pocket.",
+            "sam found shiny shell by blue sea put it in pocket",
+        )
+        self.assertTrue(soft["ok"])
+        accent = reading_score("The cat sat on a mat.", "da cat sat on a mat")
+        self.assertTrue(accent["ok"])
+        miss = reading_score("The little duck swam across the pond.", "hello banana")
+        self.assertFalse(miss["ok"])
+
+        tiny = start("reading", 4)
+        self.assertLessEqual(len(tiny.prompt.split()), 10)
+        big = start("reading", 13)
+        self.assertGreater(len(big.prompt.split()), 10)
+
+    def test_game_commands_award_earned_time_without_a_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["KIDS_WATCH_HOME"] = tmp
+            os.environ["KIDS_WATCH_NEW_PIN"] = "1234"
+            os.environ["KIDS_WATCH_PIN"] = ""
+            store = kids_watch.Store(tmp)
+            self.assertEqual(kids_watch.dispatch(store, ["set-pin"]), 0)
+            os.environ["KIDS_WATCH_PIN"] = "1234"
+            self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Sam", "7"]), 0)
+            # Kid play does not need the PIN in the environment.
+            os.environ.pop("KIDS_WATCH_PIN", None)
+            self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
+            internal = json.loads(Path(tmp, ".local/state/kids-watch/internal.json").read_text())
+            answer = internal["game"]["secret"]["answer"]
+            view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+            self.assertEqual(view["game"]["kind"], "math")
+            self.assertNotIn("secret", view["game"])
+            self.assertEqual(kids_watch.dispatch(store, ["game-answer", answer]), 0)
+            view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+            self.assertGreater(view["earned_sec"], 0)
+            self.assertEqual(view["game"]["status"], "won")
+            before = view["earned_sec"]
+
+            self.assertEqual(kids_watch.dispatch(store, ["game-start", "reading"]), 0)
+            internal = json.loads(Path(tmp, ".local/state/kids-watch/internal.json").read_text())
+            story = internal["game"]["secret"]["expected"]
+            self.assertEqual(kids_watch.dispatch(store, ["game-score-text", story]), 0)
+            view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+            self.assertGreater(view["earned_sec"], before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,13 @@ def _merge_state(raw, now):
     state["video"] = video
     if not isinstance(state.get("recent"), list):
         state["recent"] = []
+    game = watchlib._empty_game()
+    if isinstance(state.get("game"), dict):
+        game.update(state["game"])
+        if not isinstance(game.get("secret"), dict):
+            game["secret"] = {}
+    state["game"] = game
+    state["earned_sec"] = int(state.get("earned_sec") or 0)
     return state
 
 
@@ -139,11 +146,14 @@ def run_effects(effects):
 
 def notify(title, body, critical=False):
     level = "critical" if critical else "normal"
-    subprocess.run(
-        ["notify-send", "-a", "Kids Watch", "-u", level,
-         watchlib.notification_text(title), watchlib.notification_text(body)],
-        timeout=5, check=False,
-    )
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Kids Watch", "-u", level,
+             watchlib.notification_text(title), watchlib.notification_text(body)],
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def lock_session():
@@ -586,6 +596,116 @@ def _new_pin():
     return os.environ.get("KIDS_WATCH_NEW_PIN", "")
 
 
+def _game_age(config, state):
+    kid = watchlib.active_kid(config, state)
+    if kid and kid.get("age") is not None:
+        return int(kid["age"])
+    age = watchlib.judge_age(config, state)
+    if age is not None:
+        return int(age)
+    from games.earn import DEFAULT_AGE
+    return DEFAULT_AGE
+
+
+def _game_listen(store, args):
+    """Record the mic, transcribe with Whisper if present, then score reading."""
+    from games import check as game_check
+    from games.stt import find_transcriber, record_audio, transcribe_file
+
+    seconds = 10.0
+    if args:
+        try:
+            seconds = float(args[0])
+        except ValueError:
+            seconds = 10.0
+
+    def mark_listening(config, state):
+        session = watchlib.session_from_game(state.get("game"))
+        if session is None or session.kind != "reading":
+            raise watchlib.CommandError("Start a reading game first")
+        watchlib.store_game_session(
+            state, session, status="listening", message="Listening… read the story"
+        )
+        return config, state, [], still_counting(config, state)
+
+    try:
+        store.update(mark_listening)
+    except watchlib.CommandError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    transcriber = find_transcriber()
+    audio_dir = store.state_dir / "games"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    wav = audio_dir / "reading.wav"
+    transcript = ""
+    error = ""
+    try:
+        if not transcriber.get("name"):
+            raise OSError(
+                "No Whisper found. Install openai-whisper or whisper.cpp, "
+                "or ask a parent for help."
+            )
+        record_audio(wav, seconds=seconds)
+        transcript = transcribe_file(wav, work_dir=audio_dir / "stt")
+        if not transcript.strip():
+            error = "I did not catch that — try again a little louder"
+    except OSError as exc:
+        error = str(exc)
+
+    def finish(config, state, transcript=transcript, error=error):
+        session = watchlib.session_from_game(state.get("game"))
+        if session is None or session.kind != "reading":
+            raise watchlib.CommandError("Start a reading game first")
+        if error and not transcript.strip():
+            watchlib.store_game_session(
+                state, session, status="try_again", message=error
+            )
+            return config, state, [], still_counting(config, state)
+        result = game_check(session, {"transcript": transcript})
+        state, effects = _finish_game_check(state, result)
+        return config, state, effects, still_counting(config, state)
+
+    try:
+        _config, _state, effects, view = store.update(finish)
+    except watchlib.CommandError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    run_effects(effects)
+    print(json.dumps(view))
+    return 0
+
+
+def _finish_game_check(state, result):
+    """Apply a puzzle check result; bank earned time on success."""
+    session = watchlib.session_from_game(state.get("game"))
+    if session is None:
+        raise watchlib.CommandError("Start a game first")
+    if result.get("ok"):
+        granted = watchlib.apply_game_reward(state, session.reward_sec)
+        mins = max(1, round(granted / 60)) if granted else 0
+        if granted:
+            message = f"{result.get('message') or 'Yes!'} +{mins} min earned"
+        else:
+            message = "You got it! Today's earn cap is full."
+        watchlib.clear_game(state, message=message)
+        state["game"]["status"] = "won"
+        state["game"]["kind"] = session.kind
+        state["game"]["reward_sec"] = granted
+        return state, [{
+            "type": "notify",
+            "title": "Learning games",
+            "body": message,
+            "critical": False,
+        }]
+    watchlib.store_game_session(
+        state, session, status="try_again", message=result.get("message") or "Try again"
+    )
+    if result.get("transcript"):
+        state["game"]["message"] = result["message"]
+    return state, []
+
+
 def dispatch(store, args):
     cmd = args[0] if args else "status"
     if cmd == "run":
@@ -600,6 +720,8 @@ def dispatch(store, args):
             return 2
         config = _merge_config(store._read_json(store.config_path, {}))
         return 0 if watchlib.pin_ok(_pin(), config.get("pin")) else 1
+    if cmd == "game-listen":
+        return _game_listen(store, args[1:])
 
     def mutate(config, state):
         effects = []
@@ -641,10 +763,40 @@ def dispatch(store, args):
             if kid and state.get("active_kid") != before:
                 effects.append({
                     "type": "notify",
-                    "title": "Next turn",
                     "body": f"{kid['name']}'s turn",
+                    "title": "Next turn",
                     "critical": False,
                 })
+        elif cmd == "game-start":
+            if not watchlib.armed(config):
+                raise watchlib.CommandError("Add a kid first")
+            kind = args[1] if len(args) > 1 else ""
+            from games import start as game_start, get as game_get
+            if game_get(kind) is None:
+                raise watchlib.CommandError("Choose math or reading")
+            session = game_start(kind, _game_age(config, state))
+            watchlib.store_game_session(state, session, status="playing")
+        elif cmd == "game-answer":
+            session = watchlib.session_from_game(state.get("game"))
+            if session is None or session.kind != "math":
+                raise watchlib.CommandError("Start a math game first")
+            from games import check as game_check
+            answer = args[1] if len(args) > 1 else ""
+            result = game_check(session, {"answer": answer})
+            state, more = _finish_game_check(state, result)
+            effects.extend(more)
+        elif cmd == "game-score-text":
+            # Test / fallback path: score a reading attempt from typed text.
+            session = watchlib.session_from_game(state.get("game"))
+            if session is None or session.kind != "reading":
+                raise watchlib.CommandError("Start a reading game first")
+            from games import check as game_check
+            text = " ".join(args[1:]) if len(args) > 1 else ""
+            result = game_check(session, {"transcript": text})
+            state, more = _finish_game_check(state, result)
+            effects.extend(more)
+        elif cmd == "game-cancel":
+            watchlib.clear_game(state, message="")
         else:
             raise watchlib.CommandError(f"Unknown command {cmd}")
         return config, state, effects, still_counting(config, state)

@@ -128,6 +128,14 @@ def _merge_state(raw, now):
             game["secret"] = {}
     state["game"] = game
     state["earned_sec"] = int(state.get("earned_sec") or 0)
+    handoff = watchlib._empty_handoff()
+    if isinstance(state.get("handoff"), dict):
+        handoff.update(state["handoff"])
+    state["handoff"] = handoff
+    if not isinstance(state.get("skill"), dict):
+        state["skill"] = {}
+    if not isinstance(state.get("game_recent"), list):
+        state["game_recent"] = []
     return state
 
 
@@ -399,6 +407,8 @@ def still_counting(config, state):
         return False
     remaining = watchlib.day_remaining(config, state)
     over = remaining is not None and remaining <= 0
+    if watchlib.handoff_pending(state):
+        return False
     return not signals.get("locked") and not signals.get("idle") and not over
 
 
@@ -612,17 +622,21 @@ def _game_listen(store, args):
     from games import check as game_check
     from games.stt import find_transcriber, record_audio, transcribe_file
 
-    seconds = 10.0
+    # A number of seconds can be given. Without one, a longer story gets longer.
+    asked = None
     if args:
         try:
-            seconds = float(args[0])
+            asked = float(args[0])
         except ValueError:
-            seconds = 10.0
+            asked = None
+    timing = {"seconds": asked if asked is not None else 10.0}
 
     def mark_listening(config, state):
         session = watchlib.session_from_game(state.get("game"))
         if session is None or session.kind != "reading":
             raise watchlib.CommandError("Start a reading game first")
+        if asked is None:
+            timing["seconds"] = float(watchlib.listen_seconds(session.prompt))
         watchlib.store_game_session(
             state, session, status="listening", message="Listening… read the story"
         )
@@ -646,7 +660,7 @@ def _game_listen(store, args):
                 "No Whisper found. Install openai-whisper or whisper.cpp, "
                 "or ask a parent for help."
             )
-        record_audio(wav, seconds=seconds)
+        record_audio(wav, seconds=timing["seconds"])
         transcript = transcribe_file(wav, work_dir=audio_dir / "stt")
         if not transcript.strip():
             error = "I did not catch that — try again a little louder"
@@ -681,7 +695,11 @@ def _finish_game_check(state, result):
     session = watchlib.session_from_game(state.get("game"))
     if session is None:
         raise watchlib.CommandError("Start a game first")
+    played = state.get("game") or {}
     if result.get("ok"):
+        watchlib.note_game_result(
+            state, played.get("kid") or "", session.kind, played.get("tries") or 0
+        )
         granted = watchlib.apply_game_reward(state, session.reward_sec)
         mins = max(1, round(granted / 60)) if granted else 0
         if granted:
@@ -701,6 +719,10 @@ def _finish_game_check(state, result):
     watchlib.store_game_session(
         state, session, status="try_again", message=result.get("message") or "Try again"
     )
+    # A miss counts toward easier questions next time. An empty answer or
+    # silence does not.
+    if not result.get("skip"):
+        state["game"]["tries"] = int(state["game"].get("tries") or 0) + 1
     if result.get("transcript"):
         state["game"]["message"] = result["message"]
     return state, []
@@ -776,8 +798,14 @@ def dispatch(store, args):
             from games import start as game_start, get as game_get
             if game_get(kind) is None:
                 raise watchlib.CommandError("Choose math or reading")
-            session = game_start(kind, _game_age(config, state))
+            player = watchlib.active_kid(config, state) or {}
+            level = watchlib.game_level(
+                state, player.get("id") or "", kind, _game_age(config, state)
+            )
+            session = game_start(kind, level, avoid=state.get("game_recent") or [])
             watchlib.store_game_session(state, session, status="playing")
+            state["game"]["kid"] = player.get("id") or ""
+            watchlib.remember_prompt(state, session.prompt)
         elif cmd == "game-answer":
             session = watchlib.session_from_game(state.get("game"))
             if session is None or session.kind != "math":

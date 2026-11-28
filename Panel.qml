@@ -176,6 +176,7 @@ Panel {
       items.push({ id: "daily", label: strings.t("parent.daily"), value: minutesText(_state.daily_minutes), adjustable: true })
       items.push({ id: "turn", label: strings.t("parent.turn"), value: minutesText(_state.turn_minutes), adjustable: true })
       items.push({ id: "videos", label: strings.t("parent.videos"), value: _state.moderator ? "On" : "Off" })
+      items.push({ id: "turn-lock", label: strings.t("parent.turnLock"), value: _state.turn_lock === false ? "Off" : "On" })
       items.push({ id: "lock", label: strings.t("parent.lock"), value: _state.enforce_time ? "On" : "Off" })
       items.push({ id: "pause", label: strings.t("parent.pause"), value: _state.enforce_video ? "On" : "Off" })
       items.push({ id: "judge", label: strings.t("parent.judge"), value: _state.judge === "active" ? strings.t("parent.active") : strings.t("parent.youngest") })
@@ -310,8 +311,9 @@ Panel {
       gameAnswer = ""
       enqueue(["game-cancel"], ({}), "game")
     } else if (id === "game-submit") submitGameAnswer()
-    else if (id === "game-listen") enqueue(["game-listen", "12"], ({}), "game-listen")
+    else if (id === "game-listen") enqueue(["game-listen"], ({}), "game-listen")
     else if (id === "game-listening") return
+    else if (id === "turn-lock") enqueue(["set-choice", "turn_lock", state.turn_lock === false ? "on" : "off"], envPin(), "choice")
     else if (id === "pal-motion") enqueue(["set-choice", "pal_motion", state.pal_motion === false ? "on" : "off"], envPin(), "choice")
     else if (id === "end") enqueue(["end-turn"], ({}), "end-turn")
     else if (id === "lock-parent") {
@@ -668,6 +670,8 @@ Panel {
               if (root.state.over_day === true) return strings.t("status.timeUp")
               if (root.state.video && root.state.video.status === "blocked") return strings.t("status.blocked")
               if (root.state.video && root.state.video.status === "checking") return strings.t("status.checkingPlay")
+              if (root.state.handoff_from_name)
+                return strings.t("status.handoff").arg(String(root.state.handoff_from_name)).arg(String(root.state.active_kid_name || ""))
               return root.videoLine()
             }
           }
@@ -689,6 +693,31 @@ Panel {
               radius: height / 2
               color: (root.kidWatch || root.page === "games") ? gamePal.inkColor : (root.alert ? root.urgent : root.foreground)
               width: Math.max(height, parent.width * root.budgetFraction)
+            }
+          }
+
+          Row {
+            visible: root.kidWatch && root.state.kid_count > 1 && !!root.state.next_kid_name
+            width: parent.width
+            spacing: Style.space(6)
+
+            Pal {
+              id: nextPal
+              width: Style.space(22)
+              height: width
+              shape: root.state.next_kid_shape || "pawn"
+              motion: false
+            }
+
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              width: parent.width - nextPal.width - parent.spacing
+              textFormat: Text.PlainText
+              text: strings.t("turn.next").arg(String(root.state.next_kid_name || ""))
+              color: Qt.darker(root.foreground, 1.35)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
           }
 

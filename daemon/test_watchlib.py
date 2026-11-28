@@ -620,5 +620,345 @@ class Pal(unittest.TestCase):
             self.assertNotIn("hash", json.dumps(view))
 
 
+UNLOCKED = {"locked": False, "idle": False}
+LOCKED = {"locked": True, "idle": False}
+
+
+def turn_about_to_end():
+    state = watchlib.default_state(at(9))
+    state["active_kid"] = "sam"
+    state["turn_used"] = 30 * 60 - 1
+    return state
+
+
+class TurnHandoff(unittest.TestCase):
+    def test_a_turn_ending_locks_once_and_the_next_clock_waits_for_the_unlock(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium"
+        state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertEqual(state["active_kid"], "jo")
+        self.assertTrue(watchlib.handoff_pending(state))
+        self.assertFalse(counting)
+        self.assertIn({"type": "lock"}, effects)
+        self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+        notes = [e for e in effects if e["type"] == "notify"]
+        self.assertTrue(any("Sam" in e["title"] and "Jo" in e["body"] and e["critical"] for e in notes))
+        # This is a turn ending, not the day ending.
+        self.assertFalse(state["over_day"])
+        self.assertFalse(any("today" in e["title"] for e in notes))
+        used = state["daily_used"]
+
+        # Locked: nobody's clock runs, and the lock is not asked for again.
+        state, effects, counting = watchlib.apply_tick(config, state, LOCKED, at(9), 3)
+        self.assertEqual(state["daily_used"], used)
+        self.assertEqual(state["turn_used"], 0)
+        self.assertFalse(counting)
+        self.assertNotIn({"type": "lock"}, effects)
+        self.assertTrue(watchlib.handoff_pending(state))
+
+        # Unlocked: Jo's turn starts on this tick.
+        state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 2)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(counting)
+        self.assertEqual(state["turn_used"], 2)
+        self.assertEqual(state["daily_used"], used + 2)
+        self.assertTrue(any(e.get("title") == "Jo's turn" for e in effects))
+        self.assertNotIn({"type": "lock"}, effects)
+
+    def test_a_checked_video_does_not_start_playing_behind_the_lock(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state["player"] = "org.mpris.MediaPlayer2.chromium"
+        state["held_id"] = "abcdefghijk"
+        state["video"] = {
+            "id": "abcdefghijk", "title": "Ducks", "status": "ok", "reason": "Ok for this age",
+            "min_age": 3, "by": "model", "transcript": True,
+        }
+        state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(watchlib.handoff_pending(state))
+        self.assertFalse(any(e["type"] == "play" for e in effects))
+        state, effects, _counting = watchlib.apply_tick(config, state, LOCKED, at(9), 1)
+        self.assertFalse(any(e["type"] == "play" for e in effects))
+        state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+
+    def test_a_lock_that_never_shows_up_does_not_stall_the_clock(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        used = state["daily_used"]
+        locks = 0
+        for _ in range(watchlib.HANDOFF_WAIT_SEC - 1):
+            state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+            locks += sum(1 for e in effects if e["type"] == "lock")
+            self.assertFalse(counting)
+        self.assertEqual(state["daily_used"], used)
+        self.assertEqual(locks, 0)
+        state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(counting)
+        self.assertEqual(state["daily_used"], used + 1)
+
+    def test_an_unknown_session_holds_the_handoff(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        for _ in range(watchlib.HANDOFF_WAIT_SEC * 2):
+            state, effects, counting = watchlib.apply_tick(config, state, None, at(9), 1)
+            self.assertEqual(effects, [])
+            self.assertFalse(counting)
+        self.assertTrue(watchlib.handoff_pending(state))
+
+    def test_a_parent_can_turn_the_turn_lock_off(self):
+        config = armed_config()
+        watchlib.set_choice(config, "1234", "turn_lock", "off")
+        state = turn_about_to_end()
+        state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertEqual(state["active_kid"], "jo")
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(counting)
+        self.assertNotIn({"type": "lock"}, effects)
+        self.assertTrue(any("Jo's turn" in e.get("body", "") for e in effects))
+        view = watchlib.decorate(config, state, 100, counting)
+        self.assertFalse(view["turn_lock"])
+
+        # Turning it off while a handoff waits lets the clock go on.
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(watchlib.handoff_pending(state))
+        watchlib.set_choice(config, "1234", "turn_lock", "off")
+        state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(counting)
+
+    def test_a_config_without_the_setting_still_locks_between_turns(self):
+        config = armed_config()
+        del config["turn_lock"]
+        state = turn_about_to_end()
+        state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertIn({"type": "lock"}, effects)
+        self.assertTrue(watchlib.decorate(config, state, 100, False)["turn_lock"])
+
+    def test_the_day_ending_on_the_same_tick_is_the_day_ending(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state["daily_used"] = 90 * 60 - 1
+        state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(state["over_day"])
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertFalse(counting)
+        self.assertEqual(sum(1 for e in effects if e["type"] == "lock"), 1)
+        self.assertTrue(any("today" in e.get("title", "") for e in effects))
+
+    def test_the_panel_is_told_who_just_finished_and_who_is_next(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["active_kid"] = "sam"
+        view = watchlib.decorate(config, state, 100, True)
+        self.assertEqual(view["next_kid_name"], "Jo")
+        self.assertEqual(view["next_kid_shape"], watchlib.pal_item(config["kids"][1]))
+        self.assertEqual(view["handoff_from_name"], "")
+        self.assertFalse(view["handoff_pending"])
+
+        # "Done for now" hands over without a lock.
+        state = watchlib.end_turn(config, state)
+        self.assertFalse(watchlib.handoff_pending(state))
+        view = watchlib.decorate(config, state, 100, True)
+        self.assertEqual(view["active_kid_name"], "Jo")
+        self.assertEqual(view["handoff_from_name"], "Sam")
+        self.assertEqual(view["next_kid_name"], "Sam")
+        state["turn_used"] = watchlib.HANDOFF_NOTE_SEC
+        self.assertEqual(watchlib.decorate(config, state, 100, True)["handoff_from_name"], "")
+
+        one = armed_config()
+        one["kids"] = [one["kids"][0]]
+        view = watchlib.decorate(one, watchlib.default_state(at(9)), 100, True)
+        self.assertEqual(view["next_kid_name"], "")
+
+    def test_a_new_day_and_a_removed_kid_clear_a_waiting_handoff(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(watchlib.handoff_pending(state))
+        fresh, _effects, counting = watchlib.apply_tick(
+            config, json.loads(json.dumps(state)), UNLOCKED, at(9, day=23), 1
+        )
+        self.assertFalse(watchlib.handoff_pending(fresh))
+        self.assertTrue(counting)
+
+        watchlib.remove_kid(config, "1234", "jo")
+        state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertEqual(state["active_kid"], "sam")
+        self.assertTrue(counting)
+
+    def test_a_command_between_turns_does_not_restart_the_clock(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        real = kids_watch.session_signals
+        kids_watch.session_signals = lambda: dict(UNLOCKED)
+        try:
+            self.assertFalse(kids_watch.still_counting(config, state))
+            state["handoff"]["pending"] = False
+            self.assertTrue(kids_watch.still_counting(config, state))
+        finally:
+            kids_watch.session_signals = real
+
+
+class QuestionBank(unittest.TestCase):
+    def test_every_age_gets_a_whole_number_the_pad_can_type(self):
+        from games import start, check
+        rewards = []
+        for age in range(3, 18):
+            reward = None
+            for _ in range(300):
+                session = start("math", age)
+                answer = session.secret["answer"]
+                self.assertTrue(session.prompt)
+                self.assertRegex(answer, r"^\d{1,6}$", session.prompt)
+                self.assertTrue(check(session, {"answer": answer})["ok"], session.prompt)
+                self.assertFalse(check(session, {"answer": str(int(answer) + 1)})["ok"])
+                self.assertEqual(session.age, age)
+                reward = session.reward_sec
+            rewards.append(reward)
+        self.assertEqual(rewards, sorted(rewards))
+        self.assertGreater(rewards[-1], rewards[0])
+
+    def test_questions_grow_with_age(self):
+        from games import start
+
+        def prompts(age):
+            return [start("math", age).prompt for _ in range(300)]
+
+        def answers(age):
+            return [int(start("math", age).secret["answer"]) for _ in range(300)]
+
+        self.assertLessEqual(max(answers(4)), 10)
+        self.assertLessEqual(max(answers(6)), 20)
+        self.assertFalse(any("×" in p or "÷" in p for p in prompts(6)))
+        self.assertTrue(any("×" in p for p in prompts(7)))
+        self.assertTrue(any("÷" in p for p in prompts(9)))
+        self.assertTrue(any("%" in p for p in prompts(12)))
+        self.assertTrue(any("x" in p for p in prompts(15)))
+        self.assertGreater(max(answers(10)), 100)
+
+    def test_an_empty_answer_is_not_a_miss(self):
+        from games import start, check
+        session = start("math", 8)
+        self.assertTrue(check(session, {"answer": ""})["skip"])
+        self.assertFalse(check(session, {"answer": "99999"}).get("skip"))
+        story = start("reading", 8)
+        self.assertTrue(check(story, {"transcript": "  "})["skip"])
+        self.assertFalse(check(story, {"transcript": "hello banana"})["skip"])
+
+    def test_stories_grow_with_age_and_do_not_repeat_back_to_back(self):
+        from games import start
+        from games.reading_puzzle import STORIES, BANDS
+        lengths = []
+        for _oldest, band, _reward in BANDS:
+            self.assertGreaterEqual(len(STORIES[band]), watchlib.GAME_RECENT)
+            self.assertEqual(len(set(STORIES[band])), len(STORIES[band]))
+            lengths.append(sum(len(s.split()) for s in STORIES[band]) / len(STORIES[band]))
+        self.assertEqual(lengths, sorted(lengths))
+        self.assertLessEqual(len(start("reading", 6).prompt.split()), 10)
+        self.assertGreater(start("reading", 14).prompt.count("."), 1)
+        self.assertGreater(start("reading", 14).reward_sec, start("reading", 6).reward_sec)
+
+        avoided = STORIES["tiny"][0]
+        for _ in range(60):
+            self.assertNotEqual(start("reading", 4, avoid=[avoided]).prompt, avoided)
+
+    def test_listening_time_follows_the_story(self):
+        self.assertEqual(watchlib.listen_seconds("The cat sat."), 8)
+        self.assertEqual(watchlib.listen_seconds("word " * 14), 19)
+        self.assertEqual(watchlib.listen_seconds("word " * 80), 30)
+
+    def test_first_try_wins_step_up_and_a_hard_round_steps_down(self):
+        state = watchlib.default_state(at(9))
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
+        for _ in range(watchlib.SKILL_STREAK - 1):
+            watchlib.note_game_result(state, "sam", "math", 0)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
+        watchlib.note_game_result(state, "sam", "math", 0)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 8)
+        # Reading and the other kid are separate.
+        self.assertEqual(watchlib.game_level(state, "sam", "reading", 7), 7)
+        self.assertEqual(watchlib.game_level(state, "jo", "math", 10), 10)
+
+        # One miss breaks the run and does not step down.
+        watchlib.note_game_result(state, "sam", "math", 0)
+        watchlib.note_game_result(state, "sam", "math", 1)
+        watchlib.note_game_result(state, "sam", "math", 0)
+        watchlib.note_game_result(state, "sam", "math", 0)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 8)
+        watchlib.note_game_result(state, "sam", "math", watchlib.SKILL_STRUGGLE_TRIES)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
+
+        for _ in range(40):
+            watchlib.note_game_result(state, "sam", "math", 9)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MIN)
+        for _ in range(40):
+            watchlib.note_game_result(state, "sam", "math", 0)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MAX)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 17), 17)
+        self.assertEqual(watchlib.game_level(state, "tiny", "math", 1), 3)
+        # A new day keeps what a kid has shown they can do.
+        config = armed_config()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9, day=23), 1)
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MAX)
+
+    def test_game_commands_track_misses_and_raise_the_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["KIDS_WATCH_HOME"] = tmp
+            os.environ["KIDS_WATCH_NEW_PIN"] = "1234"
+            os.environ["KIDS_WATCH_PIN"] = ""
+            store = kids_watch.Store(tmp)
+            self.assertEqual(kids_watch.dispatch(store, ["set-pin"]), 0)
+            os.environ["KIDS_WATCH_PIN"] = "1234"
+            self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Sam", "7"]), 0)
+            os.environ.pop("KIDS_WATCH_PIN", None)
+            internal_path = Path(tmp, ".local/state/kids-watch/internal.json")
+            view_path = Path(tmp, ".local/state/kids-watch/state.json")
+
+            def internal():
+                return json.loads(internal_path.read_text())
+
+            self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
+            game = internal()["game"]
+            self.assertEqual(game["kid"], "sam")
+            self.assertEqual(game["age"], 7)
+            self.assertEqual(game["tries"], 0)
+            self.assertEqual(internal()["game_recent"], [game["prompt"]])
+            self.assertEqual(kids_watch.dispatch(store, ["game-answer", "99999"]), 0)
+            self.assertEqual(internal()["game"]["tries"], 1)
+            self.assertEqual(kids_watch.dispatch(store, ["game-answer"]), 0)
+            self.assertEqual(internal()["game"]["tries"], 1)
+            self.assertEqual(internal()["game"]["kid"], "sam")
+            public = json.loads(view_path.read_text())["game"]
+            self.assertNotIn("tries", public)
+            self.assertNotIn("secret", public)
+            self.assertEqual(kids_watch.dispatch(store, ["game-answer", game["secret"]["answer"]]), 0)
+            self.assertEqual(internal()["skill"]["sam"]["math"], {"offset": 0, "streak": 0})
+
+            seen = [game["prompt"]]
+            for _ in range(watchlib.SKILL_STREAK):
+                self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
+                game = internal()["game"]
+                self.assertEqual(game["age"], 7)
+                self.assertNotIn(game["prompt"], seen)
+                seen.append(game["prompt"])
+                self.assertEqual(
+                    kids_watch.dispatch(store, ["game-answer", game["secret"]["answer"]]), 0
+                )
+            self.assertEqual(internal()["skill"]["sam"]["math"]["offset"], 1)
+            self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
+            self.assertEqual(internal()["game"]["age"], 8)
+            self.assertLessEqual(len(internal()["game_recent"]), watchlib.GAME_RECENT)
+
+
 if __name__ == "__main__":
     unittest.main()

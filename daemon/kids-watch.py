@@ -165,7 +165,23 @@ def notify(title, body, critical=False):
 
 
 def lock_session():
-    subprocess.run(["loginctl", "lock-session"], timeout=5, check=False)
+    """Ask the Omarchy shell to show its lock screen.
+
+    loginctl lock-session does not drive that screen, so the day can run
+    out while the desktop stays open.
+    """
+    reply = "failed"
+    try:
+        result = subprocess.run(
+            ["omarchy-shell", "lock", "lock"],
+            timeout=5, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        reply = (result.stdout or "").strip() or f"exit {result.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        reply = str(exc)
+    print(f"kids-watch lock: {reply}", file=sys.stderr, flush=True)
+    return reply
 
 
 def _media_call(player, method):
@@ -195,8 +211,15 @@ def _browser_buses():
 
 
 def pause_player(player):
-    # Chromium is the player even when the page address was missing.
-    targets = [player] if str(player).startswith("org.mpris.") else _browser_buses()
+    # The named player can be a bus that already closed. Pause every browser
+    # too, so the video cannot keep going behind the question box.
+    targets = []
+    named = str(player or "")
+    if named.startswith("org.mpris."):
+        targets.append(named)
+    for name in _browser_buses():
+        if name not in targets:
+            targets.append(name)
     for name in targets:
         _media_call(name, "Pause")
 
@@ -260,12 +283,7 @@ def _bus_property(service, prop):
 
 
 def _unescape(text):
-    if "\\" not in text:
-        return text
-    try:
-        return bytes(text, "utf-8").decode("unicode_escape")
-    except (UnicodeError, ValueError):
-        return text
+    return watchlib.unescape_dbus(text)
 
 
 def _meta_fields(text):
@@ -279,6 +297,23 @@ def _meta_fields(text):
     if title_match:
         title = _unescape(title_match.group(1))
     return url, title
+
+
+def client_windows():
+    """Browser windows on this desktop. None when the compositor does not answer."""
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], timeout=2, text=True)
+        data = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, list):
+        return None
+    windows = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        windows.append({"class": item.get("class") or "", "title": item.get("title") or ""})
+    return windows
 
 
 def active_window():
@@ -458,6 +493,12 @@ def run_daemon(store):
         )
         live = watchlib.playing_browser(players_now)
         browser_playing = live is not None
+        windows = client_windows()
+        youtube_open = watchlib.any_youtube_window(windows)
+        # A paused player can outlive the tab. With no YouTube window and
+        # nothing playing, drop that player so the old verdict cannot stick.
+        if not youtube_open and not browser_playing:
+            cached_video = None
         if (
             hold_check
             or signature != last_signature
@@ -473,14 +514,16 @@ def run_daemon(store):
                 pending_since = 0
         now = datetime.now()
 
-        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now, live=live):
+        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now, live=live, youtube_open=youtube_open, windows=windows):
             state["model_ready"] = bool(model_binary() and store.model_path.is_file())
             moderate = (
                 bool(config.get("moderator"))
                 and watchlib.armed(config)
                 and watchlib.judge_age(config, state) is not None
             )
-            state = watchlib.note_playback(state, video, moderate)
+            state = watchlib.note_playback(
+                state, video, moderate, youtube_open=youtube_open, live=live, windows=windows
+            )
             state["live_player"] = live["player"] if live else ""
             state["live_playing"] = bool(live)
             state["live_title"] = live["title"] if live else ""
@@ -507,16 +550,9 @@ def run_daemon(store):
                     state = watchlib.remember_decision(
                         state, video_id, verdict, watchlib.judge_age(config, state)
                     )
-                    out = []
-                    if verdict.get("status") == "blocked" and config.get("enforce_video"):
-                        out.append({
-                            "type": "notify",
-                            "title": "This video is not for this age",
-                            "body": verdict.get("reason") or "Blocked",
-                            "critical": True,
-                        })
-                        if state.get("playing"):
-                            out.append({"type": "pause", "player": state.get("player") or ""})
+                    out = watchlib.announce_video(state)
+                    if verdict.get("status") == "blocked" and config.get("enforce_video") and state.get("playing"):
+                        out.append({"type": "pause", "player": state.get("player") or ""})
                     return config, state, out, still_counting(config, state)
 
                 _c, state, effects, _v = store.update(apply)
@@ -553,16 +589,9 @@ def run_daemon(store):
                         state = watchlib.remember_decision(
                             state, video_id, verdict, watchlib.judge_age(config, state)
                         )
-                        out = []
-                        if config.get("enforce_video"):
-                            out.append({
-                                "type": "notify",
-                                "title": "This video is not for this age",
-                                "body": verdict["reason"],
-                                "critical": True,
-                            })
-                            if state.get("playing"):
-                                out.append({"type": "pause", "player": state.get("player") or ""})
+                        out = watchlib.announce_video(state)
+                        if config.get("enforce_video") and state.get("playing"):
+                            out.append({"type": "pause", "player": state.get("player") or ""})
                         state["needs_check"] = False
                         return config, state, out, still_counting(config, state)
 
@@ -618,7 +647,7 @@ def _game_age(config, state):
 
 
 def _game_listen(store, args):
-    """Record the mic, transcribe with Whisper if present, then score reading."""
+    """Record the mic, transcribe with Omarchy's dictation app, then score reading."""
     from games import check as game_check
     from games.stt import find_transcriber, record_audio, transcribe_file
 
@@ -657,8 +686,7 @@ def _game_listen(store, args):
     try:
         if not transcriber.get("name"):
             raise OSError(
-                "No Whisper found. Install openai-whisper or whisper.cpp, "
-                "or ask a parent for help."
+                "Superwhisper is not available. It is the dictation app Omarchy uses."
             )
         record_audio(wav, seconds=timing["seconds"])
         transcript = transcribe_file(wav, work_dir=audio_dir / "stt")
@@ -791,6 +819,10 @@ def dispatch(store, args):
                     "title": "Next turn",
                     "critical": False,
                 })
+        elif cmd == "handoff-password":
+            effects.extend(watchlib.accept_handoff_password(config, state, _pin()))
+        elif cmd == "handoff-dismiss":
+            effects.extend(watchlib.release_handoff(config, state))
         elif cmd == "game-start":
             if not watchlib.armed(config):
                 raise watchlib.CommandError("Add a kid first")

@@ -62,7 +62,7 @@ Panel {
     if (minutes >= 60) return strings.t("bar.hours").arg(Commons.I18n.formatNumber(Math.floor(minutes / 60)))
     return strings.t("bar.minutes").arg(Commons.I18n.formatNumber(minutes))
   }
-  readonly property bool alert: state.over_day === true || !!(state.video && state.video.status === "blocked")
+  readonly property bool alert: state.over_day === true || !!(state.video && state.video.id && state.video.status === "blocked")
   readonly property var actionItems: buildActions()
   readonly property string heroTitle: {
     if (!daemonLive && !state.pin_set) return strings.t("hero.starting")
@@ -121,9 +121,12 @@ Panel {
 
   function videoLine() {
     var video = state.video || ({})
+    var title = String(video.title || video.id || "")
+    if (video.status === "checking") {
+      if (!title) return strings.t("hero.checking")
+      return strings.t("video.checking").arg(title)
+    }
     if (!video.id) return strings.t("video.none")
-    var title = String(video.title || video.id)
-    if (video.status === "checking") return strings.t("video.checking").arg(title)
     if (video.status === "blocked") return strings.t("video.blocked").arg(String(video.reason || title))
     if (video.status === "ok") return strings.t("video.ok").arg(String(video.reason || title))
     return title
@@ -668,7 +671,7 @@ Panel {
               if (!root.state.pin_set) return strings.t("status.setupPin")
               if (!(root.state.kids && root.state.kids.length)) return strings.t("status.setupKid")
               if (root.state.over_day === true) return strings.t("status.timeUp")
-              if (root.state.video && root.state.video.status === "blocked") return strings.t("status.blocked")
+              if (root.state.video && root.state.video.id && root.state.video.status === "blocked") return strings.t("status.blocked")
               if (root.state.video && root.state.video.status === "checking") return strings.t("status.checkingPlay")
               if (root.state.handoff_from_name)
                 return strings.t("status.handoff").arg(String(root.state.handoff_from_name)).arg(String(root.state.active_kid_name || ""))

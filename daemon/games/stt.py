@@ -1,30 +1,56 @@
-"""Speech-to-text helpers. Prefer Whisper when installed; degrade clearly if not."""
+"""Speech-to-text for the reading game.
 
+Omarchy's default dictation app is Superwhisper. Use that when it is the
+configured dictation backend. Whisper remains a fallback where it is installed.
+"""
+
+import json
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
+
+_BUSY_PHASES = {"recording", "transcribing", "warming"}
+
+
+def omarchy_dictation() -> str:
+    """The dictation backend chosen in Omarchy, or empty when none is set."""
+    try:
+        result = subprocess.run(
+            ["omarchy-default-dictation"],
+            timeout=3, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
 
 
 def find_transcriber() -> dict:
-    """Return {name, command} for the best available local STT, or empty name."""
-    # OpenAI whisper CLI (pip install openai-whisper)
+    """Return {name, command} for the dictation app to use, or an empty name."""
+    backend = omarchy_dictation()
+    superwhisper = shutil.which("superwhisper")
+    if superwhisper and backend == "superwhisper":
+        return {"name": "superwhisper", "command": superwhisper}
+
     whisper = shutil.which("whisper")
     if whisper:
         return {"name": "whisper", "command": whisper}
-    # whisper.cpp style binaries
-    for name in ("whisper-cli", "whisper-cpp", "main"):
+    for name in ("whisper-cli", "whisper-cpp"):
         path = shutil.which(name)
-        if path and name != "main":
+        if path:
             return {"name": name, "command": path}
-        # only accept "main" if it looks like whisper.cpp (rare on PATH)
-    # Python module available even without a console script
     try:
         import importlib.util
         if importlib.util.find_spec("whisper") is not None:
             return {"name": "whisper-module", "command": "python3"}
     except (ImportError, ValueError):
         pass
+    if superwhisper:
+        return {"name": "superwhisper", "command": superwhisper}
     return {"name": "", "command": ""}
 
 
@@ -65,16 +91,17 @@ def record_audio(dest: Path, seconds: float = 10.0) -> Path:
 
 
 def transcribe_file(wav_path: Path, work_dir: Path | None = None) -> str:
-    """Transcribe a wav with the best available Whisper. Empty string if none."""
+    """Transcribe a wav. Empty string when no words were heard."""
     info = find_transcriber()
     if not info["name"]:
         raise OSError(
-            "No speech-to-text found. Install openai-whisper or whisper.cpp "
-            "(whisper / whisper-cli on PATH)."
+            "Superwhisper is not available. It is the dictation app Omarchy uses."
         )
     wav_path = Path(wav_path)
     if not wav_path.is_file():
         raise OSError("Recording missing")
+    if info["name"] == "superwhisper":
+        return _transcribe_superwhisper(info["command"], wav_path)
 
     out_dir = Path(work_dir or tempfile.mkdtemp(prefix="kids-watch-stt-"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -106,7 +133,6 @@ def transcribe_file(wav_path: Path, work_dir: Path | None = None) -> str:
         )
         return (result.stdout or "").strip()
 
-    # whisper.cpp family: print text to stdout or write adjacent txt
     cmd = [info["command"], "-m", _guess_whisper_cpp_model(), "-f", str(wav_path),
            "-l", "en", "-otxt", "-of", str(out_dir / "out")]
     result = subprocess.run(
@@ -117,6 +143,92 @@ def transcribe_file(wav_path: Path, work_dir: Path | None = None) -> str:
     if txt.is_file():
         return txt.read_text(errors="replace").strip()
     return (result.stdout or "").strip()
+
+
+def transcript_from_superwhisper(started: dict, status: dict):
+    """The text for this file, None while Superwhisper is still working.
+
+    A missing session or a still-busy phase is None. Silence is an empty
+    string. A warning other than no-speech raises OSError.
+    """
+    if not isinstance(started, dict) or not started.get("ok"):
+        message = ""
+        if isinstance(started, dict):
+            message = str(started.get("error") or started.get("message") or "")
+        raise OSError(message or "Superwhisper could not start")
+    if isinstance(started.get("text"), str) and started.get("text").strip():
+        return started["text"].strip()
+    session_id = started.get("session_id")
+    phase = str((status or {}).get("phase") or "")
+    last = (status or {}).get("last")
+    if not isinstance(last, dict):
+        last = status if isinstance(status, dict) and "text" in status else {}
+    if session_id is not None and last.get("session_id") not in (None, session_id):
+        return None
+    if session_id is not None and last.get("session_id") != session_id:
+        return None
+    text = str(last.get("text") or "").strip()
+    warning = str(last.get("warning") or "").strip()
+    if text:
+        return text
+    if phase in _BUSY_PHASES or not last:
+        return None
+    if warning and "no speech" not in warning.lower():
+        raise OSError(warning)
+    return ""
+
+
+def _transcribe_superwhisper(command: str, wav_path: Path) -> str:
+    """Send a wav to Superwhisper and wait for that session's text.
+
+    --insert is left off so the result is not pasted into the focused window.
+    """
+    result = subprocess.run(
+        [command, "transcribe", str(wav_path)],
+        timeout=30, check=False, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise OSError(detail or "Superwhisper could not transcribe that recording")
+    started = _json_object(result.stdout)
+    deadline = time.monotonic() + 90
+    while True:
+        status = _superwhisper_status(command)
+        text = transcript_from_superwhisper(started, status)
+        if text is not None:
+            return text
+        if time.monotonic() >= deadline:
+            raise OSError("Superwhisper took too long")
+        time.sleep(0.4)
+
+
+def _superwhisper_status(command: str) -> dict:
+    result = subprocess.run(
+        [command, "status"],
+        timeout=10, check=False, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return {}
+    try:
+        return _json_object(result.stdout)
+    except OSError:
+        return {}
+
+
+def _json_object(text: str) -> dict:
+    for line in reversed(str(text or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    raise OSError("Superwhisper did not answer")
 
 
 def _guess_whisper_cpp_model() -> str:

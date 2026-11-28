@@ -195,6 +195,7 @@ class Rules(unittest.TestCase):
             config, state, {"locked": False, "idle": False}, at(9), 1
         )
         self.assertEqual(state["held_id"], "abcdefghijk")
+        self.assertEqual(state["challenge"], "play")
         self.assertTrue(any(e.get("type") == "pause" for e in effects))
         self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
         state, effects, _counting = watchlib.apply_tick(
@@ -208,6 +209,7 @@ class Rules(unittest.TestCase):
         )
         self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
         self.assertEqual(_state["held_id"], "")
+        self.assertEqual(_state["challenge"], "ok")
 
         config["allowed_videos"] = ["abcdefghijk"]
         state["video"]["status"] = "blocked"
@@ -216,6 +218,12 @@ class Rules(unittest.TestCase):
             config, state, {"locked": False, "idle": False}, at(9), 1
         )
         self.assertNotIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+
+        locked = watchlib.default_state(at(9))
+        locked, _effects, _counting = watchlib.apply_tick(
+            config, locked, {"locked": True, "idle": False}, at(9), 1
+        )
+        self.assertTrue(locked["session_locked"])
 
 
 class Decisions(unittest.TestCase):
@@ -378,7 +386,222 @@ class Decisions(unittest.TestCase):
         )
         self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium.instance1"}, effects)
         self.assertEqual(_state["held_player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertEqual(_state["challenge"], "play")
+        self.assertEqual(_state["challenge_id"], "")
         self.assertFalse(any(e.get("type") == "play" for e in effects))
+
+    def test_questions_stay_up_after_the_pause(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_playing"] = True
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_title"] = "Volcano lesson"
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "play")
+        self.assertEqual(state["challenge_id"], "")
+
+        found = {
+            "id": "abcdefghijk",
+            "title": "Volcano lesson",
+            "player": "org.mpris.MediaPlayer2.chromium.instance1",
+            "playing": False,
+        }
+        windows = [{"class": "chromium", "title": "(3) Volcano lesson - YouTube - Chromium"}]
+        state = watchlib.note_playback(
+            state, found, True, youtube_open=True, live=None, windows=windows
+        )
+        state["playing"] = False
+        state["live_playing"] = False
+        state["live_title"] = ""
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["video"]["id"], "abcdefghijk")
+        self.assertEqual(state["video"]["status"], "checking")
+        self.assertEqual(state["challenge"], "play")
+        self.assertEqual(state["challenge_id"], "abcdefghijk")
+        self.assertEqual(state["held_id"], "abcdefghijk")
+        self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium.instance1"}, effects)
+        self.assertFalse(any(effect.get("type") == "play" for effect in effects))
+
+    def test_apostrophe_in_a_bus_title_still_matches(self):
+        plain = watchlib.unescape_dbus("Baby Shark")
+        curly = watchlib.unescape_dbus("London\\342\\200\\231s")
+        already = watchlib.unescape_dbus("\\u2019")
+        self.assertEqual(plain, "Baby Shark")
+        self.assertEqual(curly, "London\u2019s")
+        self.assertEqual(already, "\u2019")
+        picked = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Paused",
+              "url": "", "title": curly + " mansion"}],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=m_XH7XjyBJo",
+             "title": "London's mansion - YouTube", "age_sec": 263},
+        )
+        self.assertEqual(picked["id"], "m_XH7XjyBJo")
+
+    def test_closing_youtube_clears_a_paused_verdict(self):
+        state = watchlib.default_state(at(9))
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Nope",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        state["challenge"] = "nok"
+        state["challenge_id"] = "abcdefghijk"
+        state["decisions"] = {"abcdefghijk": {"status": "blocked", "age": 6}}
+        blocked = dict(state["video"])
+        lingering = {
+            "id": "abcdefghijk", "title": "Nope", "player": "chromium", "playing": False,
+        }
+        cleared = watchlib.note_playback(state, lingering, True, youtube_open=False, live=None)
+        self.assertEqual(cleared["video"]["id"], "")
+        self.assertEqual(cleared["video"]["status"], "idle")
+        self.assertEqual(cleared["challenge"], "")
+        self.assertEqual(cleared["decisions"]["abcdefghijk"]["status"], "blocked")
+
+        kept = watchlib.default_state(at(9))
+        kept["video"] = blocked
+        kept = watchlib.note_playback(kept, lingering, True, youtube_open=True, live=None)
+        self.assertEqual(kept["video"]["status"], "blocked")
+        self.assertEqual(kept["video"]["id"], "abcdefghijk")
+
+    def test_back_from_a_video_clears_the_paused_line(self):
+        blocked = {
+            "id": "NwQKirh2dxE",
+            "title": "(10) Testing Everything In GTA 6 - YouTube",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        homepage = [{"class": "chromium", "title": "(10) YouTube - Chromium"}]
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        state["challenge"] = "nok"
+        state["challenge_id"] = blocked["id"]
+        cleared = watchlib.note_playback(
+            state, None, True, youtube_open=True, live=None, windows=homepage
+        )
+        self.assertEqual(cleared["video"]["status"], "idle")
+        self.assertEqual(cleared["video"]["id"], "")
+        self.assertEqual(cleared["challenge"], "")
+
+        lingering = {
+            "id": blocked["id"],
+            "title": blocked["title"],
+            "player": "chromium",
+            "playing": False,
+        }
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        cleared = watchlib.note_playback(
+            state, lingering, True, youtube_open=True, live=None, windows=homepage
+        )
+        self.assertEqual(cleared["video"]["id"], "")
+
+        watch = [{"class": "chromium", "title": "(11) Testing Everything In GTA 6 - YouTube - Chromium"}]
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        kept = watchlib.note_playback(
+            state, lingering, True, youtube_open=True, live=None, windows=watch
+        )
+        self.assertEqual(kept["video"]["status"], "blocked")
+        self.assertEqual(kept["video"]["id"], blocked["id"])
+
+    def test_a_different_playing_title_drops_the_old_verdict(self):
+        state = watchlib.default_state(at(9))
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Nope",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        state["challenge"] = "nok"
+        state["challenge_id"] = "abcdefghijk"
+        live = {"player": "org.mpris.MediaPlayer2.chromium", "title": "Volcano lesson"}
+        dropped = watchlib.note_playback(state, None, True, youtube_open=True, live=live)
+        self.assertEqual(dropped["video"]["id"], "")
+        self.assertEqual(dropped["video"]["status"], "checking")
+        self.assertIn("Volcano", dropped["video"]["title"])
+        self.assertEqual(dropped["challenge"], "")
+        dropped["challenge"] = "play"
+        again = watchlib.note_playback(dropped, None, True, youtube_open=True, live=live)
+        self.assertEqual(again["challenge"], "play")
+        self.assertEqual(again["video"]["status"], "checking")
+
+    def test_each_video_is_announced_once(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        video = {
+            "id": "abcdefghijk", "title": "Baby Shark", "player": "p", "playing": True,
+        }
+        live = {"player": "p", "title": "Baby Shark"}
+        state = watchlib.note_playback(state, video, True, youtube_open=True, live=live)
+        state["live_playing"] = True
+        state["live_player"] = "p"
+        state["live_title"] = "Baby Shark"
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertFalse(any(e.get("title") == "Checking this video" for e in effects))
+        state = watchlib.apply_verdict(state, "abcdefghijk", {
+            "status": "ok", "reason": "Ok for this age", "min_age": 3, "by": "model", "transcript": False,
+        })
+        effects = watchlib.announce_video(state)
+        self.assertEqual(effects[0]["title"], "This video is ok")
+        self.assertFalse(effects[0]["critical"])
+        self.assertEqual(watchlib.announce_video(state), [])
+
+        nxt = {
+            "id": "zzzzzzzzzzz", "title": "Volcano lesson", "player": "p", "playing": True,
+        }
+        state = watchlib.note_playback(
+            state, nxt, True, youtube_open=True, live={"player": "p", "title": "Volcano lesson"}
+        )
+        state["live_title"] = "Volcano lesson"
+        state["live_playing"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
+        state = watchlib.apply_verdict(state, "zzzzzzzzzzz", {
+            "status": "blocked", "reason": "Not for this age", "min_age": 18, "by": "model", "transcript": False,
+        })
+        effects = watchlib.announce_video(state)
+        self.assertEqual(effects[0]["title"], "This video is not for this age")
+        self.assertTrue(effects[0]["critical"])
+
+        remembered = watchlib.default_state(at(9))
+        remembered["decisions"] = {
+            "abcdefghijk": {"status": "ok", "reason": "Ok for this age", "min_age": 3, "by": "model", "age": 6},
+        }
+        remembered = watchlib.note_playback(remembered, video, True, youtube_open=True, live=live)
+        remembered = watchlib.reuse_decision(remembered, 6, [])
+        remembered["live_playing"] = True
+        remembered["live_player"] = "p"
+        remembered["live_title"] = "Baby Shark"
+        _state, effects, _counting = watchlib.apply_tick(
+            config, remembered, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "This video is ok" for e in effects))
+        self.assertFalse(any(e.get("title") == "Checking this video" for e in effects))
 
     def test_chrome_time_and_markup_in_a_reason(self):
         # 2026-01-01 00:00:00 UTC is a fixed chrome timestamp check via roundtrip.
@@ -632,7 +855,7 @@ def turn_about_to_end():
 
 
 class TurnHandoff(unittest.TestCase):
-    def test_a_turn_ending_locks_once_and_the_next_clock_waits_for_the_unlock(self):
+    def test_a_turn_ending_asks_for_the_password_and_the_clock_waits(self):
         config = armed_config()
         state = turn_about_to_end()
         state["playing"] = True
@@ -641,30 +864,36 @@ class TurnHandoff(unittest.TestCase):
         self.assertEqual(state["active_kid"], "jo")
         self.assertTrue(watchlib.handoff_pending(state))
         self.assertFalse(counting)
-        self.assertIn({"type": "lock"}, effects)
+        self.assertNotIn({"type": "lock"}, effects)
         self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
         notes = [e for e in effects if e["type"] == "notify"]
-        self.assertTrue(any("Sam" in e["title"] and "Jo" in e["body"] and e["critical"] for e in notes))
+        self.assertTrue(any(
+            "Sam" in e["title"] and "Jo" in e["body"] and "password" in e["body"] and e["critical"]
+            for e in notes
+        ))
+        self.assertFalse(any("Unlock" in e.get("body", "") or "Escape" in e.get("body", "") for e in notes))
         # This is a turn ending, not the day ending.
         self.assertFalse(state["over_day"])
         self.assertFalse(any("today" in e["title"] for e in notes))
         used = state["daily_used"]
 
-        # Locked: nobody's clock runs, and the lock is not asked for again.
-        state, effects, counting = watchlib.apply_tick(config, state, LOCKED, at(9), 3)
-        self.assertEqual(state["daily_used"], used)
-        self.assertEqual(state["turn_used"], 0)
-        self.assertFalse(counting)
-        self.assertNotIn({"type": "lock"}, effects)
-        self.assertTrue(watchlib.handoff_pending(state))
+        # A real lock, and staying unlocked, both leave the box up.
+        for signals in (LOCKED, UNLOCKED, LOCKED):
+            state, effects, counting = watchlib.apply_tick(config, state, signals, at(9), 3)
+            self.assertEqual(state["daily_used"], used)
+            self.assertEqual(state["turn_used"], 0)
+            self.assertFalse(counting)
+            self.assertNotIn({"type": "lock"}, effects)
+            self.assertTrue(watchlib.handoff_pending(state))
 
-        # Unlocked: Jo's turn starts on this tick.
+        effects = watchlib.release_handoff(config, state)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(e.get("title") == "Jo's turn" and e.get("body") == "The clock starts now." for e in effects))
         state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 2)
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
         self.assertEqual(state["turn_used"], 2)
         self.assertEqual(state["daily_used"], used + 2)
-        self.assertTrue(any(e.get("title") == "Jo's turn" for e in effects))
         self.assertNotIn({"type": "lock"}, effects)
 
     def test_a_checked_video_does_not_start_playing_behind_the_lock(self):
@@ -682,20 +911,24 @@ class TurnHandoff(unittest.TestCase):
         state, effects, _counting = watchlib.apply_tick(config, state, LOCKED, at(9), 1)
         self.assertFalse(any(e["type"] == "play" for e in effects))
         state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(watchlib.handoff_pending(state))
+        self.assertFalse(any(e["type"] == "play" for e in effects))
+        watchlib.release_handoff(config, state)
+        state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
 
-    def test_a_lock_that_never_shows_up_does_not_stall_the_clock(self):
+    def test_the_password_box_does_not_give_up_on_its_own(self):
         config = armed_config()
         state = turn_about_to_end()
         state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         used = state["daily_used"]
-        locks = 0
-        for _ in range(watchlib.HANDOFF_WAIT_SEC - 1):
+        for _ in range(watchlib.HANDOFF_WAIT_SEC * 3):
             state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
-            locks += sum(1 for e in effects if e["type"] == "lock")
             self.assertFalse(counting)
+            self.assertTrue(watchlib.handoff_pending(state))
+            self.assertNotIn({"type": "lock"}, effects)
         self.assertEqual(state["daily_used"], used)
-        self.assertEqual(locks, 0)
+        watchlib.release_handoff(config, state)
         state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
@@ -734,13 +967,102 @@ class TurnHandoff(unittest.TestCase):
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
 
-    def test_a_config_without_the_setting_still_locks_between_turns(self):
+    def test_a_config_without_the_setting_still_asks_between_turns(self):
         config = armed_config()
         del config["turn_lock"]
         state = turn_about_to_end()
         state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
-        self.assertIn({"type": "lock"}, effects)
+        self.assertNotIn({"type": "lock"}, effects)
+        self.assertTrue(watchlib.handoff_pending(state))
         self.assertTrue(watchlib.decorate(config, state, 100, False)["turn_lock"])
+
+    def test_the_parent_pin_opens_the_box_and_a_wrong_one_does_not(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        with self.assertRaises(watchlib.CommandError) as caught:
+            watchlib.accept_handoff_password(config, state, "9999")
+        self.assertEqual(str(caught.exception), "Wrong password")
+        self.assertNotIn("9999", str(caught.exception))
+        self.assertTrue(watchlib.handoff_pending(state))
+        effects = watchlib.accept_handoff_password(config, state, "1234")
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(
+            e.get("title") == "Jo's turn" and e.get("body") == "The clock starts now."
+            for e in effects
+        ))
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.accept_handoff_password(config, state, "1234")
+
+    def test_dismissing_the_box_starts_the_next_clock_without_a_password(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        used = state["daily_used"]
+        effects = watchlib.release_handoff(config, state)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(e.get("title") == "Jo's turn" for e in effects))
+        state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(counting)
+        self.assertEqual(state["daily_used"], used + 1)
+        self.assertEqual(watchlib.release_handoff(config, state), [])
+
+    def test_handoff_commands_read_the_pin_from_the_environment(self):
+        import io
+        from contextlib import redirect_stderr
+        saved = {
+            key: os.environ.get(key)
+            for key in ("KIDS_WATCH_HOME", "KIDS_WATCH_PIN", "KIDS_WATCH_NEW_PIN")
+        }
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["KIDS_WATCH_HOME"] = tmp
+                os.environ["KIDS_WATCH_NEW_PIN"] = "1234"
+                os.environ["KIDS_WATCH_PIN"] = ""
+                store = kids_watch.Store(tmp)
+                self.assertEqual(kids_watch.dispatch(store, ["set-pin"]), 0)
+                os.environ["KIDS_WATCH_PIN"] = "1234"
+                self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Sam", "6"]), 0)
+                self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Jo", "10"]), 0)
+
+                def arm(config, state):
+                    state["active_kid"] = "jo"
+                    state["handoff"] = {
+                        "from": "sam",
+                        "to": "jo",
+                        "pending": True,
+                        "seen_lock": False,
+                        "wait": 0,
+                    }
+                    return config, state, [], False
+
+                store.update(arm)
+                os.environ["KIDS_WATCH_PIN"] = "0000"
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    code = kids_watch.dispatch(store, ["handoff-password"])
+                self.assertEqual(code, 1)
+                self.assertEqual(errors.getvalue().strip(), "Wrong password")
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertTrue(view["handoff_pending"])
+                self.assertNotIn("0000", json.dumps(view))
+
+                os.environ["KIDS_WATCH_PIN"] = "1234"
+                self.assertEqual(kids_watch.dispatch(store, ["handoff-password"]), 0)
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertFalse(view["handoff_pending"])
+
+                store.update(arm)
+                os.environ["KIDS_WATCH_PIN"] = ""
+                self.assertEqual(kids_watch.dispatch(store, ["handoff-dismiss"]), 0)
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertFalse(view["handoff_pending"])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_the_day_ending_on_the_same_tick_is_the_day_ending(self):
         config = armed_config()
@@ -958,6 +1280,38 @@ class QuestionBank(unittest.TestCase):
             self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
             self.assertEqual(internal()["game"]["age"], 8)
             self.assertLessEqual(len(internal()["game_recent"]), watchlib.GAME_RECENT)
+
+
+class Dictation(unittest.TestCase):
+    def test_superwhisper_waits_for_its_own_session(self):
+        from games.stt import transcript_from_superwhisper
+
+        started = {"ok": True, "session_id": 4}
+        self.assertIsNone(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 3, "text": "an older line"},
+        }))
+        self.assertIsNone(transcript_from_superwhisper(started, {
+            "phase": "transcribing",
+            "last": {"session_id": 4, "text": ""},
+        }))
+        self.assertEqual(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 4, "text": "The cat sat on a mat."},
+        }), "The cat sat on a mat.")
+        self.assertEqual(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 4, "text": "", "warning": "No speech detected"},
+        }), "")
+        with self.assertRaises(OSError):
+            transcript_from_superwhisper({"ok": False, "error": "not running"}, {})
+
+    def test_omarchy_default_is_chosen_before_whisper(self):
+        from games import stt
+
+        found = stt.find_transcriber()
+        if stt.omarchy_dictation() == "superwhisper":
+            self.assertEqual(found["name"], "superwhisper")
 
 
 if __name__ == "__main__":

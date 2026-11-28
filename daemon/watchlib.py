@@ -16,8 +16,10 @@ MAX_NAME = 24
 LOCK_GRACE_SEC = 15
 # A stall or a sleep must not be billed as screen time.
 MAX_ELAPSED_SEC = 3
-# When a turn runs out the session locks and the next kid's clock waits for
-# the unlock. If the lock never shows up, the clock starts after this long.
+# The password box used to give up after this many seconds when a real lock
+# never appeared. It now stays up until the password is entered, or Escape
+# is pressed five times. Tests still wait past this so the clock cannot
+# start on its own.
 HANDOFF_WAIT_SEC = 10
 # How long the watch page keeps saying whose turn just ended.
 HANDOFF_NOTE_SEC = 60
@@ -77,8 +79,8 @@ def default_config():
         "allowed_videos": [],
         # Short pose changes on the kid pages. Missing means on.
         "pal_motion": True,
-        # Lock the session when a turn runs out, so the next kid starts it.
-        # Missing means on.
+        # Ask for the parent PIN when a turn runs out. Missing means on.
+        # The day's lock is separate and still uses the real lock screen.
         "turn_lock": True,
     }
 
@@ -397,9 +399,39 @@ def turn_lock_on(config):
 
 
 def handoff_pending(state):
-    """True while the next kid's clock waits for the laptop to be unlocked."""
+    """True while the next kid's clock waits on the password box."""
     handoff = state.get("handoff")
     return isinstance(handoff, dict) and bool(handoff.get("pending"))
+
+
+def release_handoff(config, state, announce=True):
+    """Clear a waiting turn. The next tick starts that kid's clock."""
+    handoff = state.get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("pending"):
+        return []
+    handoff["pending"] = False
+    handoff["seen_lock"] = False
+    handoff["wait"] = 0
+    if not announce:
+        return []
+    kid = active_kid(config, state)
+    if not kid:
+        return []
+    return [{
+        "type": "notify",
+        "title": f"{kid['name']}'s turn",
+        "body": "The clock starts now.",
+        "critical": False,
+    }]
+
+
+def accept_handoff_password(config, state, pin):
+    """The password is the parent PIN. A wrong one leaves the box up."""
+    if not handoff_pending(state):
+        raise CommandError("No turn is waiting")
+    if not pin_ok(pin, config.get("pin")):
+        raise CommandError("Wrong password")
+    return release_handoff(config, state)
 
 
 def next_kid(config, state):
@@ -429,32 +461,20 @@ def handoff_from_name(config, state):
 
 
 def _settle_handoff(config, state, known, locked, elapsed):
-    """Start the next kid's clock once the laptop has been unlocked for them."""
+    """Keep the next clock waiting until the password box is cleared.
+
+    A real session lock does not start the clock, and time passing does
+    not either. Turning the gate off does. An unknown session keeps waiting.
+    """
+    del elapsed
     handoff = state.get("handoff")
     if not isinstance(handoff, dict) or not handoff.get("pending"):
         return []
     if not known:
         return []
-    if locked and turn_lock_on(config):
-        handoff["seen_lock"] = True
+    if turn_lock_on(config):
         return []
-    if turn_lock_on(config) and not handoff.get("seen_lock"):
-        # The lock was asked for and has not shown up yet.
-        handoff["wait"] = int(handoff.get("wait") or 0) + elapsed
-        if handoff["wait"] < HANDOFF_WAIT_SEC:
-            return []
-    handoff["pending"] = False
-    handoff["seen_lock"] = False
-    handoff["wait"] = 0
-    kid = active_kid(config, state)
-    if not kid or locked:
-        return []
-    return [{
-        "type": "notify",
-        "title": f"{kid['name']}'s turn",
-        "body": "The clock starts now.",
-        "critical": False,
-    }]
+    return release_handoff(config, state, announce=not locked)
 
 
 def judge_age(config, state):
@@ -788,13 +808,13 @@ def apply_tick(config, state, signals, now, elapsed):
         day_left = day_remaining(config, state)
         day_done = day_left is not None and day_left <= 0
         if nxt and turn_lock_on(config) and not day_done:
-            # A turn ending is not the day ending. The session locks once, the
-            # next kid unlocks it, and their clock starts then.
+            # A turn ending is not the day ending. The password box waits
+            # for the parent PIN. The next kid's clock starts when it clears.
             state["handoff"]["pending"] = True
             effects.append({
                 "type": "notify",
                 "title": f"{before['name']}'s turn is over" if before else "This turn is over",
-                "body": f"{nxt['name']}'s turn is next. Unlock to start it.",
+                "body": f"Enter the password to start {nxt['name']}'s turn.",
                 "critical": True,
             })
             if state.get("playing") or state.get("live_playing"):
@@ -802,8 +822,6 @@ def apply_tick(config, state, signals, now, elapsed):
                     "type": "pause",
                     "player": state.get("player") or state.get("live_player") or "",
                 })
-            if not locked:
-                effects.append({"type": "lock"})
         elif nxt:
             effects.append({
                 "type": "notify",
@@ -884,7 +902,7 @@ def apply_tick(config, state, signals, now, elapsed):
         elif state.get("challenge") != "play":
             _open_challenge(state, "play", "", 180)
     elif handoff_pending(state):
-        # A checked video waits for the next kid rather than playing behind the lock.
+        # A checked video waits for the next kid rather than playing behind the box.
         pass
     elif status == "ok" and video_id and _safe_to_resume(state, video):
         effects.append({"type": "play", "player": state.get("player") or state.get("held_player") or ""})

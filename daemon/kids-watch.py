@@ -647,7 +647,7 @@ def _game_age(config, state):
 
 
 def _game_listen(store, args):
-    """Record the mic, transcribe with Whisper if present, then score reading."""
+    """Record the mic, transcribe with Omarchy's dictation app, then score reading."""
     from games import check as game_check
     from games.stt import find_transcriber, record_audio, transcribe_file
 
@@ -686,8 +686,7 @@ def _game_listen(store, args):
     try:
         if not transcriber.get("name"):
             raise OSError(
-                "No Whisper found. Install openai-whisper or whisper.cpp, "
-                "or ask a parent for help."
+                "Superwhisper is not available. It is the dictation app Omarchy uses."
             )
         record_audio(wav, seconds=timing["seconds"])
         transcript = transcribe_file(wav, work_dir=audio_dir / "stt")
@@ -820,6 +819,10 @@ def dispatch(store, args):
                     "title": "Next turn",
                     "critical": False,
                 })
+        elif cmd == "handoff-password":
+            effects.extend(watchlib.accept_handoff_password(config, state, _pin()))
+        elif cmd == "handoff-dismiss":
+            effects.extend(watchlib.release_handoff(config, state))
         elif cmd == "game-start":
             if not watchlib.armed(config):
                 raise watchlib.CommandError("Add a kid first")

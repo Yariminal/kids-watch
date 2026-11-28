@@ -2,8 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Starts the screen-time daemon and shows the question box while a video
-// is paused for a check. The bar panel can be closed; both keep going.
+// Starts the screen-time daemon, the question box, and the box that waits
+// between turns. The bar panel can be closed; all of these keep going.
 Item {
   id: root
 
@@ -40,6 +40,10 @@ Item {
   }
 
   ChallengeOverlay {
+    state: root.state
+  }
+
+  TurnGate {
     state: root.state
   }
 

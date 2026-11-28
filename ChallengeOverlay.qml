@@ -23,6 +23,10 @@ Item {
   readonly property string challengeId: String((state && state.challenge_id) || "")
   readonly property int nonce: Number((state && state.challenge_nonce) || 0)
   readonly property bool sessionLocked: !!(state && state.session_locked)
+  // The password box takes the keyboard while a turn is waiting.
+  readonly property bool turnGate: !!(state && state.handoff_pending)
+    && !(state && state.turn_lock === false)
+    && !(state && state.over_day)
   readonly property int age: {
     var picked = state && state.active_kid_age
     if (!(picked > 0)) picked = state && state.judge_age
@@ -32,6 +36,7 @@ Item {
   readonly property string roundKey: phase + ":" + challengeId + ":" + nonce
   readonly property bool active: (phase === "play" || phase === "ok" || phase === "nok")
     && !sessionLocked
+    && !turnGate
     && !(state && state.armed === false)
     && dismissedKey !== roundKey
   readonly property string reason: plain((state && state.video && state.video.reason) || "")

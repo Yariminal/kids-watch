@@ -5,7 +5,7 @@ import unicodedata
 
 _PUNCT = re.compile(r"[^\w\s']+", re.UNICODE)
 _SPACE = re.compile(r"\s+")
-# Tiny words kids often skip or Whisper drops.
+# Tiny words kids often skip, or that dictation drops.
 _SKIP = frozenset({"a", "an", "the", "and", "to", "of", "in", "on", "is", "it", "i"})
 
 

@@ -855,7 +855,7 @@ def turn_about_to_end():
 
 
 class TurnHandoff(unittest.TestCase):
-    def test_a_turn_ending_locks_once_and_the_next_clock_waits_for_the_unlock(self):
+    def test_a_turn_ending_asks_for_the_password_and_the_clock_waits(self):
         config = armed_config()
         state = turn_about_to_end()
         state["playing"] = True
@@ -864,30 +864,36 @@ class TurnHandoff(unittest.TestCase):
         self.assertEqual(state["active_kid"], "jo")
         self.assertTrue(watchlib.handoff_pending(state))
         self.assertFalse(counting)
-        self.assertIn({"type": "lock"}, effects)
+        self.assertNotIn({"type": "lock"}, effects)
         self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
         notes = [e for e in effects if e["type"] == "notify"]
-        self.assertTrue(any("Sam" in e["title"] and "Jo" in e["body"] and e["critical"] for e in notes))
+        self.assertTrue(any(
+            "Sam" in e["title"] and "Jo" in e["body"] and "password" in e["body"] and e["critical"]
+            for e in notes
+        ))
+        self.assertFalse(any("Unlock" in e.get("body", "") or "Escape" in e.get("body", "") for e in notes))
         # This is a turn ending, not the day ending.
         self.assertFalse(state["over_day"])
         self.assertFalse(any("today" in e["title"] for e in notes))
         used = state["daily_used"]
 
-        # Locked: nobody's clock runs, and the lock is not asked for again.
-        state, effects, counting = watchlib.apply_tick(config, state, LOCKED, at(9), 3)
-        self.assertEqual(state["daily_used"], used)
-        self.assertEqual(state["turn_used"], 0)
-        self.assertFalse(counting)
-        self.assertNotIn({"type": "lock"}, effects)
-        self.assertTrue(watchlib.handoff_pending(state))
+        # A real lock, and staying unlocked, both leave the box up.
+        for signals in (LOCKED, UNLOCKED, LOCKED):
+            state, effects, counting = watchlib.apply_tick(config, state, signals, at(9), 3)
+            self.assertEqual(state["daily_used"], used)
+            self.assertEqual(state["turn_used"], 0)
+            self.assertFalse(counting)
+            self.assertNotIn({"type": "lock"}, effects)
+            self.assertTrue(watchlib.handoff_pending(state))
 
-        # Unlocked: Jo's turn starts on this tick.
+        effects = watchlib.release_handoff(config, state)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(e.get("title") == "Jo's turn" and e.get("body") == "The clock starts now." for e in effects))
         state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 2)
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
         self.assertEqual(state["turn_used"], 2)
         self.assertEqual(state["daily_used"], used + 2)
-        self.assertTrue(any(e.get("title") == "Jo's turn" for e in effects))
         self.assertNotIn({"type": "lock"}, effects)
 
     def test_a_checked_video_does_not_start_playing_behind_the_lock(self):
@@ -905,20 +911,24 @@ class TurnHandoff(unittest.TestCase):
         state, effects, _counting = watchlib.apply_tick(config, state, LOCKED, at(9), 1)
         self.assertFalse(any(e["type"] == "play" for e in effects))
         state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(watchlib.handoff_pending(state))
+        self.assertFalse(any(e["type"] == "play" for e in effects))
+        watchlib.release_handoff(config, state)
+        state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
 
-    def test_a_lock_that_never_shows_up_does_not_stall_the_clock(self):
+    def test_the_password_box_does_not_give_up_on_its_own(self):
         config = armed_config()
         state = turn_about_to_end()
         state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         used = state["daily_used"]
-        locks = 0
-        for _ in range(watchlib.HANDOFF_WAIT_SEC - 1):
+        for _ in range(watchlib.HANDOFF_WAIT_SEC * 3):
             state, effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
-            locks += sum(1 for e in effects if e["type"] == "lock")
             self.assertFalse(counting)
+            self.assertTrue(watchlib.handoff_pending(state))
+            self.assertNotIn({"type": "lock"}, effects)
         self.assertEqual(state["daily_used"], used)
-        self.assertEqual(locks, 0)
+        watchlib.release_handoff(config, state)
         state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
@@ -957,13 +967,102 @@ class TurnHandoff(unittest.TestCase):
         self.assertFalse(watchlib.handoff_pending(state))
         self.assertTrue(counting)
 
-    def test_a_config_without_the_setting_still_locks_between_turns(self):
+    def test_a_config_without_the_setting_still_asks_between_turns(self):
         config = armed_config()
         del config["turn_lock"]
         state = turn_about_to_end()
         state, effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
-        self.assertIn({"type": "lock"}, effects)
+        self.assertNotIn({"type": "lock"}, effects)
+        self.assertTrue(watchlib.handoff_pending(state))
         self.assertTrue(watchlib.decorate(config, state, 100, False)["turn_lock"])
+
+    def test_the_parent_pin_opens_the_box_and_a_wrong_one_does_not(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        with self.assertRaises(watchlib.CommandError) as caught:
+            watchlib.accept_handoff_password(config, state, "9999")
+        self.assertEqual(str(caught.exception), "Wrong password")
+        self.assertNotIn("9999", str(caught.exception))
+        self.assertTrue(watchlib.handoff_pending(state))
+        effects = watchlib.accept_handoff_password(config, state, "1234")
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(
+            e.get("title") == "Jo's turn" and e.get("body") == "The clock starts now."
+            for e in effects
+        ))
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.accept_handoff_password(config, state, "1234")
+
+    def test_dismissing_the_box_starts_the_next_clock_without_a_password(self):
+        config = armed_config()
+        state = turn_about_to_end()
+        state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        used = state["daily_used"]
+        effects = watchlib.release_handoff(config, state)
+        self.assertFalse(watchlib.handoff_pending(state))
+        self.assertTrue(any(e.get("title") == "Jo's turn" for e in effects))
+        state, _effects, counting = watchlib.apply_tick(config, state, UNLOCKED, at(9), 1)
+        self.assertTrue(counting)
+        self.assertEqual(state["daily_used"], used + 1)
+        self.assertEqual(watchlib.release_handoff(config, state), [])
+
+    def test_handoff_commands_read_the_pin_from_the_environment(self):
+        import io
+        from contextlib import redirect_stderr
+        saved = {
+            key: os.environ.get(key)
+            for key in ("KIDS_WATCH_HOME", "KIDS_WATCH_PIN", "KIDS_WATCH_NEW_PIN")
+        }
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["KIDS_WATCH_HOME"] = tmp
+                os.environ["KIDS_WATCH_NEW_PIN"] = "1234"
+                os.environ["KIDS_WATCH_PIN"] = ""
+                store = kids_watch.Store(tmp)
+                self.assertEqual(kids_watch.dispatch(store, ["set-pin"]), 0)
+                os.environ["KIDS_WATCH_PIN"] = "1234"
+                self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Sam", "6"]), 0)
+                self.assertEqual(kids_watch.dispatch(store, ["add-kid", "Jo", "10"]), 0)
+
+                def arm(config, state):
+                    state["active_kid"] = "jo"
+                    state["handoff"] = {
+                        "from": "sam",
+                        "to": "jo",
+                        "pending": True,
+                        "seen_lock": False,
+                        "wait": 0,
+                    }
+                    return config, state, [], False
+
+                store.update(arm)
+                os.environ["KIDS_WATCH_PIN"] = "0000"
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    code = kids_watch.dispatch(store, ["handoff-password"])
+                self.assertEqual(code, 1)
+                self.assertEqual(errors.getvalue().strip(), "Wrong password")
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertTrue(view["handoff_pending"])
+                self.assertNotIn("0000", json.dumps(view))
+
+                os.environ["KIDS_WATCH_PIN"] = "1234"
+                self.assertEqual(kids_watch.dispatch(store, ["handoff-password"]), 0)
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertFalse(view["handoff_pending"])
+
+                store.update(arm)
+                os.environ["KIDS_WATCH_PIN"] = ""
+                self.assertEqual(kids_watch.dispatch(store, ["handoff-dismiss"]), 0)
+                view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
+                self.assertFalse(view["handoff_pending"])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_the_day_ending_on_the_same_tick_is_the_day_ending(self):
         config = armed_config()
@@ -1181,6 +1280,38 @@ class QuestionBank(unittest.TestCase):
             self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
             self.assertEqual(internal()["game"]["age"], 8)
             self.assertLessEqual(len(internal()["game_recent"]), watchlib.GAME_RECENT)
+
+
+class Dictation(unittest.TestCase):
+    def test_superwhisper_waits_for_its_own_session(self):
+        from games.stt import transcript_from_superwhisper
+
+        started = {"ok": True, "session_id": 4}
+        self.assertIsNone(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 3, "text": "an older line"},
+        }))
+        self.assertIsNone(transcript_from_superwhisper(started, {
+            "phase": "transcribing",
+            "last": {"session_id": 4, "text": ""},
+        }))
+        self.assertEqual(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 4, "text": "The cat sat on a mat."},
+        }), "The cat sat on a mat.")
+        self.assertEqual(transcript_from_superwhisper(started, {
+            "phase": "idle",
+            "last": {"session_id": 4, "text": "", "warning": "No speech detected"},
+        }), "")
+        with self.assertRaises(OSError):
+            transcript_from_superwhisper({"ok": False, "error": "not running"}, {})
+
+    def test_omarchy_default_is_chosen_before_whisper(self):
+        from games import stt
+
+        found = stt.find_transcriber()
+        if stt.omarchy_dictation() == "superwhisper":
+            self.assertEqual(found["name"], "superwhisper")
 
 
 if __name__ == "__main__":

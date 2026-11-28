@@ -15,6 +15,17 @@ MAX_NAME = 24
 LOCK_GRACE_SEC = 15
 # A stall or a sleep must not be billed as screen time.
 MAX_ELAPSED_SEC = 3
+# When a turn runs out the session locks and the next kid's clock waits for
+# the unlock. If the lock never shows up, the clock starts after this long.
+HANDOFF_WAIT_SEC = 10
+# How long the watch page keeps saying whose turn just ended.
+HANDOFF_NOTE_SEC = 60
+# Learning games pitch their questions at the kid's age plus this many years.
+SKILL_MIN = -2
+SKILL_MAX = 3
+SKILL_STREAK = 3
+SKILL_STRUGGLE_TRIES = 3
+GAME_RECENT = 6
 
 # Board-game pieces. Order is the parent-row cycle. No separate color.
 PAL_ITEMS = (
@@ -65,6 +76,9 @@ def default_config():
         "allowed_videos": [],
         # Short pose changes on the kid pages. Missing means on.
         "pal_motion": True,
+        # Lock the session when a turn runs out, so the next kid starts it.
+        # Missing means on.
+        "turn_lock": True,
     }
 
 
@@ -94,7 +108,16 @@ def default_state(now):
         "video": _empty_video(),
         "recent": [],
         "game": _empty_game(),
+        "handoff": _empty_handoff(),
+        # Per kid and game: how far above or below their age the questions sit.
+        # This is not cleared at midnight.
+        "skill": {},
+        "game_recent": [],
     }
+
+
+def _empty_handoff():
+    return {"from": "", "to": "", "pending": False, "seen_lock": False, "wait": 0}
 
 
 def _empty_video():
@@ -120,6 +143,8 @@ def _empty_game():
         "input": "",
         "secret": {},
         "age": 7,
+        "tries": 0,
+        "kid": "",
     }
 
 
@@ -306,7 +331,7 @@ def set_number(config, pin, key, value, low, high):
 
 def set_choice(config, pin, key, value):
     require_pin(config, pin)
-    if key in ("moderator", "enforce_time", "enforce_video", "pal_motion"):
+    if key in ("moderator", "enforce_time", "enforce_video", "pal_motion", "turn_lock"):
         config[key] = str(value).lower() in ("1", "true", "yes", "on")
         return config
     if key == "judge":
@@ -346,10 +371,82 @@ def end_turn(config, state):
     kids = config.get("kids") or []
     if len(kids) < 2:
         return state
+    before = active_kid(config, state)
     state["active_kid"] = _next_kid_id(kids, state.get("active_kid"))
     state["turn_used"] = 0
     state["prev_turn_remaining"] = None
+    handoff = _empty_handoff()
+    handoff["from"] = before["id"] if before else ""
+    handoff["to"] = state["active_kid"]
+    state["handoff"] = handoff
     return state
+
+
+def turn_lock_on(config):
+    if not isinstance(config, dict) or "turn_lock" not in config:
+        return True
+    return bool(config.get("turn_lock"))
+
+
+def handoff_pending(state):
+    """True while the next kid's clock waits for the laptop to be unlocked."""
+    handoff = state.get("handoff")
+    return isinstance(handoff, dict) and bool(handoff.get("pending"))
+
+
+def next_kid(config, state):
+    kids = config.get("kids") or []
+    if len(kids) < 2:
+        return None
+    wanted = _next_kid_id(kids, (active_kid(config, state) or {}).get("id"))
+    for kid in kids:
+        if kid["id"] == wanted:
+            return kid
+    return None
+
+
+def handoff_from_name(config, state):
+    """Name of the kid whose turn just ended, for the first minute after it."""
+    handoff = state.get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("from"):
+        return ""
+    if handoff.get("to") != state.get("active_kid"):
+        return ""
+    if not handoff.get("pending") and int(state.get("turn_used") or 0) >= HANDOFF_NOTE_SEC:
+        return ""
+    for kid in config.get("kids") or []:
+        if kid["id"] == handoff["from"]:
+            return kid["name"]
+    return ""
+
+
+def _settle_handoff(config, state, known, locked, elapsed):
+    """Start the next kid's clock once the laptop has been unlocked for them."""
+    handoff = state.get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("pending"):
+        return []
+    if not known:
+        return []
+    if locked and turn_lock_on(config):
+        handoff["seen_lock"] = True
+        return []
+    if turn_lock_on(config) and not handoff.get("seen_lock"):
+        # The lock was asked for and has not shown up yet.
+        handoff["wait"] = int(handoff.get("wait") or 0) + elapsed
+        if handoff["wait"] < HANDOFF_WAIT_SEC:
+            return []
+    handoff["pending"] = False
+    handoff["seen_lock"] = False
+    handoff["wait"] = 0
+    kid = active_kid(config, state)
+    if not kid or locked:
+        return []
+    return [{
+        "type": "notify",
+        "title": f"{kid['name']}'s turn",
+        "body": "The clock starts now.",
+        "critical": False,
+    }]
 
 
 def judge_age(config, state):
@@ -419,6 +516,7 @@ def _ensure_kid(config, state):
         state["active_kid"] = ids[0]
         state["turn_used"] = 0
         state["prev_turn_remaining"] = None
+        state["handoff"] = _empty_handoff()
     return state
 
 
@@ -443,6 +541,12 @@ def decorate(config, state, now_epoch, counting):
     view["active_kid_age"] = int(kid["age"]) if kid else None
     view["active_kid_shape"] = pal_item(kid) if kid else ""
     view["pal_motion"] = pal_motion_on(config)
+    upcoming = next_kid(config, state)
+    view["next_kid_name"] = upcoming["name"] if upcoming else ""
+    view["next_kid_shape"] = pal_item(upcoming) if upcoming else ""
+    view["turn_lock"] = turn_lock_on(config)
+    view["handoff_pending"] = handoff_pending(state)
+    view["handoff_from_name"] = handoff_from_name(config, state)
     view["judge_age"] = judge_age(config, state)
     view["judge"] = config.get("judge") or "youngest"
     view["daily_minutes"] = int(config.get("daily_minutes") or 0)
@@ -504,13 +608,83 @@ def session_from_game(game):
 
 def store_game_session(state, session, status="playing", message=""):
     from games.base import public_view
+    old = state.get("game") if isinstance(state.get("game"), dict) else {}
+    # The same round keeps its count of misses and who is playing it.
+    same = old.get("kind") == session.kind and old.get("prompt") == session.prompt
     view = public_view(session, status=status, message=message)
     state["game"] = {
         **view,
         "secret": dict(session.secret),
         "age": int(session.age),
+        "tries": int(old.get("tries") or 0) if same else 0,
+        "kid": str(old.get("kid") or "") if same else "",
     }
     return state
+
+
+def _skill(state, kid_id, kind):
+    table = state.get("skill")
+    if not isinstance(table, dict):
+        table = {}
+        state["skill"] = table
+    kid = table.get(str(kid_id or ""))
+    if not isinstance(kid, dict):
+        kid = {}
+        table[str(kid_id or "")] = kid
+    entry = kid.get(kind)
+    if not isinstance(entry, dict):
+        entry = {"offset": 0, "streak": 0}
+        kid[kind] = entry
+    return entry
+
+
+def game_level(state, kid_id, kind, age):
+    """The age a game pitches its questions at: the kid's age, nudged by how they do."""
+    try:
+        years = int(age)
+    except (TypeError, ValueError):
+        years = 7
+    try:
+        offset = int(_skill(state, kid_id, kind).get("offset") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    offset = max(SKILL_MIN, min(SKILL_MAX, offset))
+    return max(3, min(17, years + offset))
+
+
+def note_game_result(state, kid_id, kind, tries):
+    """Step the questions up after a run of first-try wins, down after a hard round."""
+    entry = _skill(state, kid_id, kind)
+    offset = int(entry.get("offset") or 0)
+    streak = int(entry.get("streak") or 0)
+    misses = max(0, int(tries or 0))
+    if misses == 0:
+        streak += 1
+        if streak >= SKILL_STREAK:
+            offset = min(SKILL_MAX, offset + 1)
+            streak = 0
+    else:
+        streak = 0
+        if misses >= SKILL_STRUGGLE_TRIES:
+            offset = max(SKILL_MIN, offset - 1)
+    entry["offset"] = offset
+    entry["streak"] = streak
+    return state
+
+
+def remember_prompt(state, prompt):
+    """Keep the last few prompts so the next round is a different one."""
+    recent = [p for p in (state.get("game_recent") or []) if isinstance(p, str)]
+    if prompt:
+        recent.append(str(prompt))
+    state["game_recent"] = recent[-GAME_RECENT:]
+    return state
+
+
+def listen_seconds(prompt):
+    """How long to record a kid reading this aloud. Slow readers get room."""
+    words = len(str(prompt or "").split())
+    return max(8, min(30, 5 + words))
 
 
 def clear_game(state, message=""):
@@ -543,15 +717,21 @@ def apply_tick(config, state, signals, now, elapsed):
         state["prev_day_remaining"] = None
         state["prev_turn_remaining"] = None
         state["game"] = _empty_game()
+        state["handoff"] = _empty_handoff()
 
     _ensure_kid(config, state)
     is_armed = armed(config)
     known = isinstance(signals, dict)
     locked = bool(known and signals.get("locked"))
     idle = bool(known and signals.get("idle"))
+    effects.extend(_settle_handoff(config, state, known, locked, elapsed))
+    # Between turns nobody's clock runs.
+    holding = handoff_pending(state)
     remaining_before = day_remaining(config, state)
     over = remaining_before is not None and remaining_before <= 0
-    counting = bool(is_armed and known and not locked and not idle and not over and elapsed > 0)
+    counting = bool(
+        is_armed and known and not locked and not idle and not over and not holding and elapsed > 0
+    )
 
     if counting:
         state["daily_used"] = int(state.get("daily_used") or 0) + elapsed
@@ -565,9 +745,29 @@ def apply_tick(config, state, signals, now, elapsed):
         and int(config.get("turn_minutes") or 0) > 0
         and int(state.get("turn_used") or 0) >= int(config["turn_minutes"]) * 60
     ):
+        before = active_kid(config, state)
         state = end_turn(config, state)
         nxt = active_kid(config, state)
-        if nxt:
+        day_left = day_remaining(config, state)
+        day_done = day_left is not None and day_left <= 0
+        if nxt and turn_lock_on(config) and not day_done:
+            # A turn ending is not the day ending. The session locks once, the
+            # next kid unlocks it, and their clock starts then.
+            state["handoff"]["pending"] = True
+            effects.append({
+                "type": "notify",
+                "title": f"{before['name']}'s turn is over" if before else "This turn is over",
+                "body": f"{nxt['name']}'s turn is next. Unlock to start it.",
+                "critical": True,
+            })
+            if state.get("playing") or state.get("live_playing"):
+                effects.append({
+                    "type": "pause",
+                    "player": state.get("player") or state.get("live_player") or "",
+                })
+            if not locked:
+                effects.append({"type": "lock"})
+        elif nxt:
             effects.append({
                 "type": "notify",
                 "title": "Next turn",
@@ -584,7 +784,7 @@ def apply_tick(config, state, signals, now, elapsed):
         if just_over:
             effects.append({
                 "type": "notify",
-                "title": "Screen time is over",
+                "title": "Screen time is over for today",
                 "body": "Ask a parent to add more time.",
                 "critical": True,
             })
@@ -641,6 +841,9 @@ def apply_tick(config, state, signals, now, elapsed):
                 "critical": False,
             })
             state["held_id"] = video_id
+    elif handoff_pending(state):
+        # A checked video waits for the next kid rather than playing behind the lock.
+        pass
     elif status == "ok" and video_id and _safe_to_resume(state, video):
         effects.append({"type": "play", "player": state.get("player") or state.get("held_player") or ""})
         state["held_id"] = ""
@@ -651,7 +854,10 @@ def apply_tick(config, state, signals, now, elapsed):
     elif state.get("held_id") and state.get("held_id") != video_id:
         state["held_id"] = ""
 
-    counting_now = bool(is_armed and known and not locked and not idle and not over_now)
+    counting_now = bool(
+        is_armed and known and not locked and not idle and not over_now
+        and not handoff_pending(state)
+    )
     return state, effects, counting_now
 
 

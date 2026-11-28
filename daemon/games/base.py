@@ -25,7 +25,7 @@ class Puzzle:
         raise NotImplementedError
 
     def check(self, session: PuzzleSession, payload: dict) -> dict:
-        """Return {ok, message, transcript?}."""
+        """Return {ok, message, transcript?, skip?}. skip marks a non-attempt."""
         raise NotImplementedError
 
 
@@ -48,11 +48,18 @@ def kinds() -> list[dict]:
     ]
 
 
-def start(kind: str, age: int) -> PuzzleSession:
+def start(kind: str, age: int, avoid=()) -> PuzzleSession:
+    """Start a round. ``avoid`` holds recent prompts so a kid is not asked twice."""
     puzzle = get(kind)
     if puzzle is None:
         raise KeyError(kind)
-    return puzzle.start(int(age))
+    seen = set(avoid or ())
+    session = puzzle.start(int(age))
+    for _ in range(12):
+        if session.prompt not in seen:
+            break
+        session = puzzle.start(int(age))
+    return session
 
 
 def check(session: PuzzleSession, payload: dict) -> dict:

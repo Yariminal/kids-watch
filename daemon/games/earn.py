@@ -16,6 +16,8 @@ def empty_game():
         "input": "",
         "secret": {},
         "age": DEFAULT_AGE,
+        "tries": 0,
+        "kid": "",
     }
 
 

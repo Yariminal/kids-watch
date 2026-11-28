@@ -10,9 +10,14 @@ Click the timer beside the clock.
 2. Add each kid and their age. Videos are judged for the youngest age, unless you switch that.
 3. Screen time is one shared daily limit. With two or more kids, it is also split into turns.
 4. "Done for now" hands the laptop to the next kid. Adding time, changing ages, and allowing a video need the PIN.
+5. Each kid gets a board-game piece: a pawn, a ball, a racing car and so on. It shows whose turn it is and who is next. A parent can change it.
+
+A turn ending is not the day ending. When a turn runs out, the laptop locks once and any video pauses. The next kid unlocks it, and their clock starts then; nobody's time runs while it is locked. When the day's time runs out, the laptop locks and keeps locking until a parent adds time. "Lock between turns" in the parent controls turns the first one off.
 
 A new YouTube video is paused as soon as it starts. The check reads its English captions, then a small model on this computer answers yes or no for the age you entered. If the video is ok, it continues. If it is not, it stays paused. Captions come from YouTube, because the video is already streaming. The decision does not leave the laptop. A video with no captions is judged from its title. Obvious words are blocked even when the model is still thinking. A parent can allow a single video from the panel.
 
 While a video is checking, or any time from Learning games, a kid can play short math or reading rounds. Finishing a round adds time to a separate earned-watch counter (not the parent bonus, and not the wait itself). That earned time extends the daily allowance, up to 30 minutes per day. Reading aloud uses Whisper when `whisper` / `whisper-cli` is on the PATH (or the `whisper` Python module); scoring is forgiving for accents and partial matches.
+
+Questions and stories follow the age of the kid whose turn it is, one age at a time: counting at 4, times tables at 8, percentages at 12, equations at 14. Three first-try wins in a row move that kid up a year, to at most three years above their age. A round that takes three or more misses moves them down a year, to at most two below. Harder rounds earn more time. Math and reading are tracked apart, and the last few questions are not asked again.
 
 A forgotten PIN can be cleared by deleting `~/.config/kids-watch/config.json`. A kid who can open a terminal can also stop the background service. The panel is there so that does not have to be the normal way.

@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import os
 import re
+import time
 
 PIN_ROUNDS = 80_000
 MAX_KIDS = 8
@@ -104,6 +105,13 @@ def default_state(now):
         "live_player": "",
         "live_playing": False,
         "live_title": "",
+        "challenge": "",
+        "challenge_id": "",
+        "challenge_until": 0,
+        "challenge_nonce": 0,
+        "challenge_playing": False,
+        "session_locked": False,
+        "announced": "",
         "decisions": {},
         "video": _empty_video(),
         "recent": [],
@@ -701,6 +709,31 @@ def apply_game_reward(state, reward_sec):
     return add_earned(state, reward_sec)
 
 
+def _open_challenge(state, phase, video_id, seconds):
+    """Show the question box, or the OK / NOK card, for this video."""
+    video_id = video_id or ""
+    previous = (state.get("challenge") or "", state.get("challenge_id") or "")
+    state["challenge"] = phase
+    state["challenge_id"] = video_id
+    state["challenge_until"] = time.time() + seconds
+    if previous != (phase, video_id):
+        state["challenge_nonce"] = int(state.get("challenge_nonce") or 0) + 1
+    return state
+
+
+def _sync_challenge(state, status, video_id):
+    """Turn a finished check into OK or NOK, then let the card time out."""
+    phase = state.get("challenge") or ""
+    cid = state.get("challenge_id") or ""
+    if phase == "play" and status in ("ok", "blocked") and video_id and cid == video_id:
+        return _open_challenge(state, "ok" if status == "ok" else "nok", video_id, 8)
+    if phase in ("ok", "nok") and time.time() >= float(state.get("challenge_until") or 0):
+        state["challenge"] = ""
+        state["challenge_id"] = ""
+        state["challenge_until"] = 0
+    return state
+
+
 def apply_tick(config, state, signals, now, elapsed):
     """Advance one tick. signals is {locked, idle} or None when unknown."""
     effects = []
@@ -718,6 +751,10 @@ def apply_tick(config, state, signals, now, elapsed):
         state["prev_turn_remaining"] = None
         state["game"] = _empty_game()
         state["handoff"] = _empty_handoff()
+        state["challenge"] = ""
+        state["challenge_id"] = ""
+        state["challenge_until"] = 0
+        state["announced"] = ""
 
     _ensure_kid(config, state)
     is_armed = armed(config)
@@ -826,21 +863,26 @@ def apply_tick(config, state, signals, now, elapsed):
     playing_known_ok = (status == "ok" or allowed) and bool(video_id) and same_title
     unknown_hold = bool(state.get("live_playing")) and not playing_known_ok
     should_hold = can_enforce and (identified_hold or unknown_hold)
-    if should_hold and (state.get("playing") or state.get("live_playing")):
+    was_playing = bool(state.get("challenge_playing"))
+    now_playing = bool(state.get("playing") or state.get("live_playing"))
+    if should_hold and now_playing:
         target = state.get("player") or state.get("live_player") or ""
         effects.append({"type": "pause", "player": target})
         if state.get("live_player"):
             state["held_player"] = state["live_player"]
         elif target:
             state["held_player"] = target
+        # The question box opens with the pause. OK or NOK replaces it when
+        # the check finishes. Pressing play on a blocked video brings NOK back.
         if status == "checking" and video_id and state.get("held_id") != video_id:
-            effects.append({
-                "type": "notify",
-                "title": "Checking this video",
-                "body": "It stays paused until Kids Watch decides.",
-                "critical": False,
-            })
             state["held_id"] = video_id
+            _open_challenge(state, "play", video_id, 180)
+        elif status == "blocked" and video_id:
+            if not was_playing:
+                state["challenge"] = ""
+            _open_challenge(state, "nok", video_id, 8)
+        elif state.get("challenge") != "play":
+            _open_challenge(state, "play", "", 180)
     elif handoff_pending(state):
         # A checked video waits for the next kid rather than playing behind the lock.
         pass
@@ -853,6 +895,30 @@ def apply_tick(config, state, signals, now, elapsed):
         state["held_player"] = ""
     elif state.get("held_id") and state.get("held_id") != video_id:
         state["held_id"] = ""
+
+    # The player is paused for the whole check. Keep the questions up after
+    # PlaybackStatus leaves "playing", and attach them once the page id arrives.
+    if can_enforce and status == "checking" and not now_playing and (video_id or state.get("held_player")):
+        if state.get("challenge") != "play":
+            _open_challenge(state, "play", video_id, 180)
+        elif video_id and not state.get("challenge_id"):
+            state["challenge_id"] = video_id
+        if video_id and state.get("held_player") and not state.get("held_id"):
+            state["held_id"] = video_id
+
+    _sync_challenge(state, status, video_id)
+    state["session_locked"] = locked
+    state["challenge_playing"] = now_playing
+    # Questions and the NOK card stay up while the check runs. Pause again
+    # every tick, including when the player already reports paused, so a video
+    # that starts again behind the box does not keep playing.
+    phase = state.get("challenge") or ""
+    if can_enforce and phase in ("play", "nok") and not locked:
+        effects = [effect for effect in effects if effect.get("type") != "play"]
+        if not any(effect.get("type") == "pause" for effect in effects):
+            target = state.get("held_player") or state.get("player") or state.get("live_player") or ""
+            effects.append({"type": "pause", "player": target})
+    effects.extend(announce_video(state))
 
     counting_now = bool(
         is_armed and known and not locked and not idle and not over_now
@@ -871,11 +937,83 @@ def _warn_crossing(effects, state, key, remaining, marks):
             effects.append({"type": "notify", "title": "Kids Watch", "body": body, "critical": critical})
 
 
-def note_playback(state, video, moderate):
-    """video is {id, title, player, playing} or None."""
-    if not video or not video.get("id"):
-        state["playing"] = False
+def note_playback(state, video, moderate, youtube_open=True, live=None, windows=None):
+    """video is {id, title, player, playing} or None.
+
+    youtube_open is false once no browser window is on YouTube, even if a
+    paused player is still listed. windows is the compositor's client list,
+    or None when that list is unknown. live is {player, title} while a
+    browser is playing.
+    """
+    live = live or {}
+    live_title = str(live.get("title") or "")
+    live_playing = bool(live.get("player"))
+    detected_playing = bool(video and video.get("playing"))
+    playing = detected_playing or live_playing
+    # Back from a video leaves the YouTube homepage up and the player stopped.
+    # Keep a paused verdict only while that video's page is still open.
+    if not playing and (
+        not youtube_open or not _page_still_shows(windows, video, state)
+    ):
+        return _clear_video(state)
+
+    detected_title = str((video or {}).get("title") or "")
+    trust_detected = bool(video and video.get("id")) and not _titles_disagree(detected_title, live_title)
+    if live_playing and not trust_detected:
+        return _begin_unknown(state, live, moderate)
+    if video and video.get("id"):
+        return _adopt_video(state, video, moderate)
+    state["playing"] = playing
+    return state
+
+
+def _clear_video(state):
+    """Forget the current video. Saved decisions stay."""
+    state["video"] = _empty_video()
+    state["playing"] = False
+    state["player"] = ""
+    state["needs_check"] = False
+    state["held_id"] = ""
+    state["held_player"] = ""
+    state["challenge"] = ""
+    state["challenge_id"] = ""
+    state["challenge_until"] = 0
+    state["announced"] = ""
+    return state
+
+
+def _begin_unknown(state, live, moderate):
+    """A browser is playing a title we cannot attach to a saved verdict yet."""
+    title = _clip(str(live.get("title") or ""), 80)
+    current = state.get("video") or _empty_video()
+    status = "checking" if moderate else "idle"
+    leaving = bool(current.get("id")) or _titles_disagree(current.get("title") or "", title)
+    state["playing"] = True
+    state["player"] = str(live.get("player") or "")
+    if not leaving and current.get("status") == status:
+        if title:
+            current["title"] = title
+        state["video"] = current
         return state
+    state["video"] = {
+        "id": "",
+        "title": title,
+        "status": status,
+        "reason": "",
+        "min_age": None,
+        "by": "",
+        "transcript": False,
+    }
+    state["needs_check"] = False
+    state["held_id"] = ""
+    state["held_player"] = ""
+    state["challenge"] = ""
+    state["challenge_id"] = ""
+    state["challenge_until"] = 0
+    return state
+
+
+def _adopt_video(state, video, moderate):
     state["playing"] = bool(video.get("playing"))
     state["player"] = str(video.get("player") or "")
     current = state.get("video") or _empty_video()
@@ -891,10 +1029,43 @@ def note_playback(state, video, moderate):
             "transcript": False,
         }
         state["needs_check"] = bool(moderate)
+        phase = state.get("challenge") or ""
+        cid = state.get("challenge_id") or ""
+        if phase == "play" and cid in ("", video["id"]):
+            state["challenge_id"] = video["id"]
+        elif cid != video["id"]:
+            state["challenge"] = ""
+            state["challenge_id"] = ""
+            state["challenge_until"] = 0
     elif title:
         current["title"] = title
         state["video"] = current
     return state
+
+
+def announce_video(state):
+    """Notify once for each video id and status. Checking, ok, and blocked."""
+    video = state.get("video") or {}
+    video_id = video.get("id") or ""
+    status = video.get("status") or ""
+    if not video_id or status not in ("checking", "ok", "blocked"):
+        return []
+    key = f"{video_id}:{status}"
+    if state.get("announced") == key:
+        return []
+    state["announced"] = key
+    title = video.get("title") or ""
+    reason = video.get("reason") or ""
+    if status == "checking":
+        return [{"type": "notify", "title": "Checking this video", "body": title, "critical": False}]
+    if status == "blocked":
+        return [{
+            "type": "notify",
+            "title": "This video is not for this age",
+            "body": reason or "Blocked",
+            "critical": True,
+        }]
+    return [{"type": "notify", "title": "This video is ok", "body": reason or title, "critical": False}]
 
 
 def keyword_verdict(text, age):
@@ -966,6 +1137,8 @@ def apply_verdict(state, video_id, verdict):
     })
     state["video"] = current
     state["needs_check"] = False
+    if state.get("challenge") == "play" and (state.get("challenge_id") or "") in ("", video_id):
+        _open_challenge(state, "ok" if verdict.get("status") == "ok" else "nok", video_id, 8)
     recent = list(state.get("recent") or [])
     recent.insert(0, {
         "id": video_id,
@@ -1206,6 +1379,12 @@ def _same_title(left, right):
     return _titles_match(left, right) or _titles_match(right, left)
 
 
+def _titles_disagree(left, right):
+    if not left or not right:
+        return False
+    return not _same_title(left, right)
+
+
 def _safe_to_resume(state, video):
     """Resume only a video this daemon paused, and only if it is still that video."""
     video_id = (video or {}).get("id") or ""
@@ -1266,6 +1445,33 @@ def _browser_player(players, window, history):
     return str(chosen.get("player") or ""), str(chosen.get("status") or "").lower() == "playing"
 
 
+_COUNT_PREFIX = re.compile(r"^\(\d+\)\s*")
+
+
+def _window_shows_video(window, title, video_id):
+    """The window is that watch page, not the YouTube homepage."""
+    if not _window_is_youtube(window):
+        return False
+    shown = str(window.get("title") or "")
+    if video_id and video_id in shown:
+        return True
+    if not title:
+        return False
+    return _titles_match(shown, title)
+
+
+def _page_still_shows(windows, detected, state):
+    """True when the paused video's page is still open. Unknown stays true."""
+    if windows is None:
+        return True
+    candidate = detected if detected and (detected.get("id") or detected.get("title")) else (state.get("video") or {})
+    title = str(candidate.get("title") or "")
+    video_id = str(candidate.get("id") or "")
+    if not title and not video_id:
+        return False
+    return any(_window_shows_video(window, title, video_id) for window in windows)
+
+
 def _window_is_youtube(window):
     if not window:
         return False
@@ -1276,9 +1482,45 @@ def _window_is_youtube(window):
     return klass in ("chromium", "google-chrome", "brave-browser", "firefox", "floorp") or "chrom" in klass
 
 
+def unescape_dbus(text):
+    """Decode a busctl string. Non-ASCII bytes arrive as octal escapes."""
+    raw = str(text or "")
+    if "\\" not in raw:
+        return raw
+    try:
+        decoded = bytes(raw, "utf-8").decode("unicode_escape")
+    except (UnicodeError, ValueError):
+        return raw
+    try:
+        return decoded.encode("latin-1").decode("utf-8")
+    except (UnicodeError, ValueError):
+        return decoded
+
+
+def any_youtube_window(windows):
+    """True when a browser window is on YouTube. Unknown stays true."""
+    if windows is None:
+        return True
+    return any(_window_is_youtube(window) for window in windows)
+
+
+_APOSTROPHES = str.maketrans({
+    "\u2019": "'",
+    "\u2018": "'",
+    "`": "'",
+    "\u00b4": "'",
+    "\u02bc": "'",
+})
+
+
 def _titles_match(window_title, history_title):
-    history = history_title.lower().replace(" - youtube", "").strip()
-    return bool(history) and history in window_title.lower()
+    history = _fold_title(history_title).replace(" - youtube", "").strip()
+    return bool(history) and history in _fold_title(window_title)
+
+
+def _fold_title(text):
+    folded = str(text or "").translate(_APOSTROPHES).lower()
+    return _COUNT_PREFIX.sub("", folded)
 
 
 def _clip(text, limit):

@@ -2,13 +2,46 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Starts the screen-time daemon. The bar panel can be closed; the daemon
-// keeps the clock and the video check going.
+// Starts the screen-time daemon and shows the question box while a video
+// is paused for a check. The bar panel can be closed; both keep going.
 Item {
   id: root
 
   property string home: Quickshell.env("HOME")
+  property var state: ({})
   readonly property string cli: home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py"
+
+  function applyState(raw) {
+    try {
+      var parsed = JSON.parse(String(raw || ""))
+      state = parsed && typeof parsed === "object" ? parsed : ({})
+    } catch (e) {
+      state = ({})
+    }
+  }
+
+  FileView {
+    id: stateFile
+    path: root.home + "/.local/state/kids-watch/state.json"
+    watchChanges: true
+    printErrors: false
+    blockLoading: true
+    onLoaded: root.applyState(text())
+    onFileChanged: reload()
+  }
+
+  // The daemon replaces this file every second. A watch on that replace
+  // often does not fire, so the question box would stay on the first read.
+  Timer {
+    interval: 1000
+    running: true
+    repeat: true
+    onTriggered: stateFile.reload()
+  }
+
+  ChallengeOverlay {
+    state: root.state
+  }
 
   Component.onCompleted: boot.running = true
 

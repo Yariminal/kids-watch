@@ -195,6 +195,7 @@ class Rules(unittest.TestCase):
             config, state, {"locked": False, "idle": False}, at(9), 1
         )
         self.assertEqual(state["held_id"], "abcdefghijk")
+        self.assertEqual(state["challenge"], "play")
         self.assertTrue(any(e.get("type") == "pause" for e in effects))
         self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
         state, effects, _counting = watchlib.apply_tick(
@@ -208,6 +209,7 @@ class Rules(unittest.TestCase):
         )
         self.assertIn({"type": "play", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
         self.assertEqual(_state["held_id"], "")
+        self.assertEqual(_state["challenge"], "ok")
 
         config["allowed_videos"] = ["abcdefghijk"]
         state["video"]["status"] = "blocked"
@@ -216,6 +218,12 @@ class Rules(unittest.TestCase):
             config, state, {"locked": False, "idle": False}, at(9), 1
         )
         self.assertNotIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium"}, effects)
+
+        locked = watchlib.default_state(at(9))
+        locked, _effects, _counting = watchlib.apply_tick(
+            config, locked, {"locked": True, "idle": False}, at(9), 1
+        )
+        self.assertTrue(locked["session_locked"])
 
 
 class Decisions(unittest.TestCase):
@@ -378,7 +386,222 @@ class Decisions(unittest.TestCase):
         )
         self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium.instance1"}, effects)
         self.assertEqual(_state["held_player"], "org.mpris.MediaPlayer2.chromium.instance1")
+        self.assertEqual(_state["challenge"], "play")
+        self.assertEqual(_state["challenge_id"], "")
         self.assertFalse(any(e.get("type") == "play" for e in effects))
+
+    def test_questions_stay_up_after_the_pause(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_playing"] = True
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium.instance1"
+        state["live_title"] = "Volcano lesson"
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "play")
+        self.assertEqual(state["challenge_id"], "")
+
+        found = {
+            "id": "abcdefghijk",
+            "title": "Volcano lesson",
+            "player": "org.mpris.MediaPlayer2.chromium.instance1",
+            "playing": False,
+        }
+        windows = [{"class": "chromium", "title": "(3) Volcano lesson - YouTube - Chromium"}]
+        state = watchlib.note_playback(
+            state, found, True, youtube_open=True, live=None, windows=windows
+        )
+        state["playing"] = False
+        state["live_playing"] = False
+        state["live_title"] = ""
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["video"]["id"], "abcdefghijk")
+        self.assertEqual(state["video"]["status"], "checking")
+        self.assertEqual(state["challenge"], "play")
+        self.assertEqual(state["challenge_id"], "abcdefghijk")
+        self.assertEqual(state["held_id"], "abcdefghijk")
+        self.assertIn({"type": "pause", "player": "org.mpris.MediaPlayer2.chromium.instance1"}, effects)
+        self.assertFalse(any(effect.get("type") == "play" for effect in effects))
+
+    def test_apostrophe_in_a_bus_title_still_matches(self):
+        plain = watchlib.unescape_dbus("Baby Shark")
+        curly = watchlib.unescape_dbus("London\\342\\200\\231s")
+        already = watchlib.unescape_dbus("\\u2019")
+        self.assertEqual(plain, "Baby Shark")
+        self.assertEqual(curly, "London\u2019s")
+        self.assertEqual(already, "\u2019")
+        picked = watchlib.pick_video(
+            [{"player": "org.mpris.MediaPlayer2.chromium.instance1", "status": "Paused",
+              "url": "", "title": curly + " mansion"}],
+            {"class": "foot", "title": "terminal"},
+            {"url": "https://www.youtube.com/watch?v=m_XH7XjyBJo",
+             "title": "London's mansion - YouTube", "age_sec": 263},
+        )
+        self.assertEqual(picked["id"], "m_XH7XjyBJo")
+
+    def test_closing_youtube_clears_a_paused_verdict(self):
+        state = watchlib.default_state(at(9))
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Nope",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        state["challenge"] = "nok"
+        state["challenge_id"] = "abcdefghijk"
+        state["decisions"] = {"abcdefghijk": {"status": "blocked", "age": 6}}
+        blocked = dict(state["video"])
+        lingering = {
+            "id": "abcdefghijk", "title": "Nope", "player": "chromium", "playing": False,
+        }
+        cleared = watchlib.note_playback(state, lingering, True, youtube_open=False, live=None)
+        self.assertEqual(cleared["video"]["id"], "")
+        self.assertEqual(cleared["video"]["status"], "idle")
+        self.assertEqual(cleared["challenge"], "")
+        self.assertEqual(cleared["decisions"]["abcdefghijk"]["status"], "blocked")
+
+        kept = watchlib.default_state(at(9))
+        kept["video"] = blocked
+        kept = watchlib.note_playback(kept, lingering, True, youtube_open=True, live=None)
+        self.assertEqual(kept["video"]["status"], "blocked")
+        self.assertEqual(kept["video"]["id"], "abcdefghijk")
+
+    def test_back_from_a_video_clears_the_paused_line(self):
+        blocked = {
+            "id": "NwQKirh2dxE",
+            "title": "(10) Testing Everything In GTA 6 - YouTube",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        homepage = [{"class": "chromium", "title": "(10) YouTube - Chromium"}]
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        state["challenge"] = "nok"
+        state["challenge_id"] = blocked["id"]
+        cleared = watchlib.note_playback(
+            state, None, True, youtube_open=True, live=None, windows=homepage
+        )
+        self.assertEqual(cleared["video"]["status"], "idle")
+        self.assertEqual(cleared["video"]["id"], "")
+        self.assertEqual(cleared["challenge"], "")
+
+        lingering = {
+            "id": blocked["id"],
+            "title": blocked["title"],
+            "player": "chromium",
+            "playing": False,
+        }
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        cleared = watchlib.note_playback(
+            state, lingering, True, youtube_open=True, live=None, windows=homepage
+        )
+        self.assertEqual(cleared["video"]["id"], "")
+
+        watch = [{"class": "chromium", "title": "(11) Testing Everything In GTA 6 - YouTube - Chromium"}]
+        state = watchlib.default_state(at(9))
+        state["video"] = dict(blocked)
+        kept = watchlib.note_playback(
+            state, lingering, True, youtube_open=True, live=None, windows=watch
+        )
+        self.assertEqual(kept["video"]["status"], "blocked")
+        self.assertEqual(kept["video"]["id"], blocked["id"])
+
+    def test_a_different_playing_title_drops_the_old_verdict(self):
+        state = watchlib.default_state(at(9))
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Nope",
+            "status": "blocked",
+            "reason": "Not for this age",
+            "min_age": 18,
+            "by": "model",
+            "transcript": False,
+        }
+        state["challenge"] = "nok"
+        state["challenge_id"] = "abcdefghijk"
+        live = {"player": "org.mpris.MediaPlayer2.chromium", "title": "Volcano lesson"}
+        dropped = watchlib.note_playback(state, None, True, youtube_open=True, live=live)
+        self.assertEqual(dropped["video"]["id"], "")
+        self.assertEqual(dropped["video"]["status"], "checking")
+        self.assertIn("Volcano", dropped["video"]["title"])
+        self.assertEqual(dropped["challenge"], "")
+        dropped["challenge"] = "play"
+        again = watchlib.note_playback(dropped, None, True, youtube_open=True, live=live)
+        self.assertEqual(again["challenge"], "play")
+        self.assertEqual(again["video"]["status"], "checking")
+
+    def test_each_video_is_announced_once(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        video = {
+            "id": "abcdefghijk", "title": "Baby Shark", "player": "p", "playing": True,
+        }
+        live = {"player": "p", "title": "Baby Shark"}
+        state = watchlib.note_playback(state, video, True, youtube_open=True, live=live)
+        state["live_playing"] = True
+        state["live_player"] = "p"
+        state["live_title"] = "Baby Shark"
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertFalse(any(e.get("title") == "Checking this video" for e in effects))
+        state = watchlib.apply_verdict(state, "abcdefghijk", {
+            "status": "ok", "reason": "Ok for this age", "min_age": 3, "by": "model", "transcript": False,
+        })
+        effects = watchlib.announce_video(state)
+        self.assertEqual(effects[0]["title"], "This video is ok")
+        self.assertFalse(effects[0]["critical"])
+        self.assertEqual(watchlib.announce_video(state), [])
+
+        nxt = {
+            "id": "zzzzzzzzzzz", "title": "Volcano lesson", "player": "p", "playing": True,
+        }
+        state = watchlib.note_playback(
+            state, nxt, True, youtube_open=True, live={"player": "p", "title": "Volcano lesson"}
+        )
+        state["live_title"] = "Volcano lesson"
+        state["live_playing"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "Checking this video" for e in effects))
+        state = watchlib.apply_verdict(state, "zzzzzzzzzzz", {
+            "status": "blocked", "reason": "Not for this age", "min_age": 18, "by": "model", "transcript": False,
+        })
+        effects = watchlib.announce_video(state)
+        self.assertEqual(effects[0]["title"], "This video is not for this age")
+        self.assertTrue(effects[0]["critical"])
+
+        remembered = watchlib.default_state(at(9))
+        remembered["decisions"] = {
+            "abcdefghijk": {"status": "ok", "reason": "Ok for this age", "min_age": 3, "by": "model", "age": 6},
+        }
+        remembered = watchlib.note_playback(remembered, video, True, youtube_open=True, live=live)
+        remembered = watchlib.reuse_decision(remembered, 6, [])
+        remembered["live_playing"] = True
+        remembered["live_player"] = "p"
+        remembered["live_title"] = "Baby Shark"
+        _state, effects, _counting = watchlib.apply_tick(
+            config, remembered, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertTrue(any(e.get("title") == "This video is ok" for e in effects))
+        self.assertFalse(any(e.get("title") == "Checking this video" for e in effects))
 
     def test_chrome_time_and_markup_in_a_reason(self):
         # 2026-01-01 00:00:00 UTC is a fixed chrome timestamp check via roundtrip.

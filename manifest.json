@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "kids.watch",
   "name": "Kids Watch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Yariminal",
   "license": "MIT",
   "description": "Screen time, turns between kids, an on-laptop YouTube check, and learning games that earn watch time.",

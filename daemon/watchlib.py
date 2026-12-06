@@ -1855,3 +1855,31 @@ def _english_reason(text):
 
 def notification_text(text):
     return _clip(text, 180)
+
+
+def notice_kind(title, body=""):
+    """Which notice shows the pal. Empty when this message is not one of them."""
+    title = str(title or "").strip()
+    body = str(body or "").strip()
+    if title == "Checking this video":
+        return "checking"
+    if title == "This video is ok":
+        return "approved"
+    if title == "This video is not for this age":
+        return "declined"
+    if title == "Learning games":
+        return "game-won"
+    if title == "Screen time is over for today":
+        return "time-up"
+    if title in ("Next turn", "This turn is over") or title.endswith("'s turn is over"):
+        return "turn"
+    if title.endswith("'s turn") and body.startswith("The clock starts"):
+        return "turn"
+    if title == "Kids Watch" and body == "1 minute left in this turn":
+        return "turn"
+    if title == "Kids Watch" and body in (
+        "5 minutes of screen time left",
+        "1 minute of screen time left",
+    ):
+        return "time-low"
+    return ""

@@ -33,6 +33,8 @@ Item {
   property int misses: 0
   property bool offerDismissed: false
   property var reportQueue: []
+  property int hopToken: 0
+  property int shakeToken: 0
 
   readonly property string phase: String((state && state.challenge) || "")
   readonly property string challengeId: String((state && state.challenge_id) || "")
@@ -74,6 +76,13 @@ Item {
     && !heldHere
     && dismissedKey !== roundKey
   readonly property string reason: plain((state && state.video && state.video.reason) || "")
+
+  // Each check, approval, and refusal plays once. The pal stays on this box,
+  // not on the video underneath.
+  onPhaseChanged: Qt.callLater(function() {
+    if (root.phase === "nok") root.shakeToken = root.shakeToken + 1
+    else if (root.phase === "play" || root.phase === "ok") root.hopToken = root.hopToken + 1
+  })
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -329,7 +338,7 @@ Item {
         spacing: Commons.Style.space(16)
 
         Item {
-          visible: root.phase === "play"
+          visible: root.phase === "play" || root.phase === "ok" || root.phase === "nok"
           width: parent.width
           height: quizPal.height
           Pal {
@@ -338,7 +347,9 @@ Item {
             width: Commons.Style.space(56)
             height: width
             shape: root.palShape
-            motion: !(root.state && root.state.pal_motion === false) && root.phase === "play"
+            motion: !(root.state && root.state.pal_motion === false) && (root.phase === "play" || root.phase === "ok" || root.phase === "nok")
+            hopToken: root.hopToken
+            shakeToken: root.shakeToken
           }
         }
 

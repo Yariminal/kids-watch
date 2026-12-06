@@ -35,6 +35,7 @@ Panel {
   property string seenKidId: ""
   property string seenGameStatus: ""
   property bool lowLatched: false
+  property bool timeUpSeen: false
   property int hopToken: 0
   property int waveToken: 0
   property int shakeToken: 0
@@ -399,6 +400,13 @@ Panel {
     seenGameStatus = st
   }
 
+  function noteTimeUp() {
+    var over = state.over_day === true
+    if (over && !timeUpSeen && (kidWatch || page === "games"))
+      shakeToken = shakeToken + 1
+    timeUpSeen = over
+  }
+
   function noteLowTime() {
     if (budgetFraction >= 0.2) {
       lowLatched = false
@@ -461,7 +469,10 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onActionItemsChanged: if (cursorIndex >= actionItems.length) cursorIndex = 0
-  onStateChanged: noteKidAndGame()
+  onStateChanged: {
+    noteKidAndGame()
+    noteTimeUp()
+  }
   onPageChanged: noteLowTime()
   onBudgetFractionChanged: noteLowTime()
   onOpenedChanged: if (opened) {

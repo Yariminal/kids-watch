@@ -1622,5 +1622,22 @@ class QuestionBox(unittest.TestCase):
         self.assertTrue(any(effect.get("type") == "pause" for effect in effects))
 
 
+class NoticeKind(unittest.TestCase):
+    def test_the_pal_notices_and_nothing_else(self):
+        self.assertEqual(watchlib.notice_kind("Checking this video", "Baby Shark"), "checking")
+        self.assertEqual(watchlib.notice_kind("This video is ok", "Ok for this age"), "approved")
+        self.assertEqual(watchlib.notice_kind("This video is not for this age", "Blocked"), "declined")
+        self.assertEqual(watchlib.notice_kind("Kids Watch", "1 minute left in this turn"), "turn")
+        self.assertEqual(watchlib.notice_kind("Arbel's turn is over", "Enter the password"), "turn")
+        self.assertEqual(watchlib.notice_kind("This turn is over", ""), "turn")
+        self.assertEqual(watchlib.notice_kind("Next turn", "Ella's turn"), "turn")
+        self.assertEqual(watchlib.notice_kind("Ella's turn", "The clock starts now."), "turn")
+        self.assertEqual(watchlib.notice_kind("Kids Watch", "5 minutes of screen time left"), "time-low")
+        self.assertEqual(watchlib.notice_kind("Kids Watch", "1 minute of screen time left"), "time-low")
+        self.assertEqual(watchlib.notice_kind("Screen time is over for today", "Ask a parent"), "time-up")
+        self.assertEqual(watchlib.notice_kind("Learning games", "Yes! +1 min earned"), "game-won")
+        self.assertEqual(watchlib.notice_kind("Kids Watch", "Something else"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

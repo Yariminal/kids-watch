@@ -159,6 +159,9 @@ def run_effects(effects):
 
 
 def notify(title, body, critical=False):
+    kind = watchlib.notice_kind(title, body)
+    if kind:
+        _write_notice(kind, title, body)
     level = "critical" if critical else "normal"
     try:
         subprocess.run(
@@ -167,6 +170,25 @@ def notify(title, body, critical=False):
             timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _write_notice(kind, title, body):
+    """Tell the shell to show the pal for this notice. The desktop toast stays."""
+    path = Path.home() / ".local" / "state" / "kids-watch" / "moment.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "token": str(int(time.time() * 1000)),
+            "kind": kind,
+            "title": watchlib.notification_text(title),
+            "body": watchlib.notification_text(body),
+        }
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
         pass
 
 

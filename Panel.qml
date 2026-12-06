@@ -789,7 +789,7 @@ Panel {
 
             Pal {
               id: gamePal
-              width: readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
+              width: gameColumn.readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
               height: width
               shape: root.activeShape
               motion: root.palMotion && root.page === "games"

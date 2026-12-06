@@ -30,6 +30,9 @@ Item {
   property string playKey: ""
   property string seenResult: ""
   property string dismissedKey: ""
+  property int misses: 0
+  property bool offerDismissed: false
+  property var reportQueue: []
 
   readonly property string phase: String((state && state.challenge) || "")
   readonly property string challengeId: String((state && state.challenge_id) || "")
@@ -39,12 +42,19 @@ Item {
   readonly property bool turnGate: !!(state && state.handoff_pending)
     && !(state && state.turn_lock === false)
     && !(state && state.over_day)
+  readonly property int levelOffset: {
+    var n = Number(state && state.active_question_level)
+    return isFinite(n) ? Math.round(n) : 0
+  }
   readonly property int age: {
     var picked = state && state.active_kid_age
     if (!(picked > 0)) picked = state && state.judge_age
     var n = Number(picked)
-    return isFinite(n) && n > 0 ? Math.round(n) : 6
+    var years = isFinite(n) && n > 0 ? Math.round(n) : 6
+    return Bank.clampAge(years + levelOffset)
   }
+  readonly property bool asking: !!(state && state.level_offer) && !offerDismissed
+  readonly property string palShape: String((state && state.active_kid_shape) || "pawn")
   readonly property string roundKey: phase + ":" + challengeId + ":" + nonce
   readonly property string pageTitle: plain((state && state.live_title) || (state && state.video && state.video.title) || "")
   readonly property string pagePlayer: String((state && (state.live_player || state.player || state.held_player)) || "")
@@ -78,7 +88,9 @@ Item {
   }
 
   function promptText() {
+    if (asking) return strings.t("level.ask")
     if (feedback === "yes") return strings.t("challenge.yes")
+    if (feedback === "easier") return strings.t("level.easier")
     if (feedback === "again") return strings.t("challenge.again")
     var kind = question.kind
     if (kind === "count") return strings.t("challenge.count")
@@ -118,6 +130,25 @@ Item {
     choiceList = next.choices || []
     feedback = ""
     inputLocked = false
+    misses = 0
+  }
+
+  function report(command) {
+    reportQueue.push(command)
+    pumpReport()
+  }
+
+  function pumpReport() {
+    if (reportProc.running || reportQueue.length === 0) return
+    var command = reportQueue[0]
+    reportQueue = reportQueue.slice(1)
+    reportProc.command = ["python3", home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py", command]
+    reportProc.running = true
+  }
+
+  function chooseLevel(yes) {
+    offerDismissed = true
+    report(yes ? "level-yes" : "level-not-yet")
   }
 
   function sync() {
@@ -141,11 +172,20 @@ Item {
     var choice = choiceList[choiceIndex]
     if (!choice) return
     if (choice.ok) {
+      if (misses === 0) report("question-easy")
       feedback = "yes"
       inputLocked = true
       nextTimer.restart()
     } else {
-      feedback = "again"
+      misses += 1
+      if (misses >= 3) {
+        report("question-hard")
+        feedback = "easier"
+        inputLocked = true
+        nextTimer.restart()
+      } else {
+        feedback = "again"
+      }
     }
   }
 
@@ -169,7 +209,11 @@ Item {
     if (!leaveProc.running) leaveProc.running = true
   }
 
-  onStateChanged: sync()
+  onStateChanged: {
+    if (!(state && state.level_offer)) offerDismissed = false
+    sync()
+  }
+  onAgeChanged: if (phase === "play" && !inputLocked) loadQuestion()
   Component.onCompleted: sync()
   onActiveChanged: {
     if (active) Qt.callLater(function() { if (root.active) catcher.forceActiveFocus() })
@@ -195,6 +239,11 @@ Item {
     id: leaveProc
     command: ["python3", root.home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py", "challenge-dismiss"]
     onExited: root.leaving = false
+  }
+
+  Process {
+    id: reportProc
+    onExited: root.pumpReport()
   }
 
   OverlayWindow {
@@ -259,7 +308,7 @@ Item {
             event.accepted = true
             return
           }
-          if (root.phase !== "play" || root.inputLocked) return
+          if (root.asking || root.phase !== "play" || root.inputLocked) return
           var pick = -1
           if (event.key === Qt.Key_1) pick = 0
           else if (event.key === Qt.Key_2) pick = 1
@@ -279,8 +328,22 @@ Item {
         anchors.topMargin: card.contentTopInset
         spacing: Commons.Style.space(16)
 
-        Text {
+        Item {
           visible: root.phase === "play"
+          width: parent.width
+          height: quizPal.height
+          Pal {
+            id: quizPal
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: Commons.Style.space(56)
+            height: width
+            shape: root.palShape
+            motion: !(root.state && root.state.pal_motion === false) && root.phase === "play"
+          }
+        }
+
+        Text {
+          visible: root.phase === "play" && !root.asking
           width: parent.width
           textFormat: Text.PlainText
           text: strings.t("challenge.while")
@@ -337,7 +400,7 @@ Item {
         }
 
         Item {
-          visible: root.phase === "play" && (root.question.kind === "color" || root.question.kind === "shape")
+          visible: root.phase === "play" && !root.asking && (root.question.kind === "color" || root.question.kind === "shape")
           width: parent.width
           height: Commons.Style.space(72)
           ShapeMark {
@@ -350,7 +413,7 @@ Item {
         }
 
         Item {
-          visible: root.phase === "play" && root.question.kind === "count"
+          visible: root.phase === "play" && !root.asking && root.question.kind === "count"
           width: parent.width
           height: countRow.implicitHeight
           Row {
@@ -371,7 +434,31 @@ Item {
         }
 
         Column {
-          visible: root.phase === "play"
+          visible: root.phase === "play" && root.asking
+          width: parent.width
+          spacing: Commons.Style.space(12)
+          Button {
+            width: parent.width
+            fontSize: Commons.Style.font.heading
+            fontFamily: Commons.Style.font.family
+            foreground: Commons.Color.menu.text
+            bordered: true
+            text: strings.t("level.yes")
+            onClicked: root.chooseLevel(true)
+          }
+          Button {
+            width: parent.width
+            fontSize: Commons.Style.font.heading
+            fontFamily: Commons.Style.font.family
+            foreground: Commons.Color.menu.text
+            bordered: true
+            text: strings.t("level.notYet")
+            onClicked: root.chooseLevel(false)
+          }
+        }
+
+        Column {
+          visible: root.phase === "play" && !root.asking
           width: parent.width
           spacing: Commons.Style.space(12)
           Repeater {

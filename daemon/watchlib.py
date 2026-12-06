@@ -128,6 +128,11 @@ def default_state(now):
         # Per kid and game: how far above or below their age the questions sit.
         # This is not cleared at midnight.
         "skill": {},
+        # One question level per kid, as years above or below their age.
+        # The copy on the kid in config is the one that is kept.
+        "question_level": {},
+        "question_streak": {},
+        "level_offer": "",
         "game_recent": [],
     }
 
@@ -246,6 +251,7 @@ def add_kid(config, pin, name, age):
         "name": cleaned,
         "age": years,
         "shape": next_pal(kids),
+        "question_level": 0,
     })
     config["kids"] = kids
     return config
@@ -551,6 +557,7 @@ def _ensure_kid(config, state):
         state["turn_used"] = 0
         state["prev_turn_remaining"] = None
         state["handoff"] = _empty_handoff()
+    bind_question_levels(config, state)
     return state
 
 
@@ -568,12 +575,17 @@ def decorate(config, state, now_epoch, counting):
             "name": k["name"],
             "age": int(k["age"]),
             "shape": pal_item(k),
+            "question_level": question_offset(state, k["id"]),
         })
     view["kids"] = shown
     view["kid_count"] = len(shown)
     view["active_kid_name"] = kid["name"] if kid else ""
     view["active_kid_age"] = int(kid["age"]) if kid else None
     view["active_kid_shape"] = pal_item(kid) if kid else ""
+    view["active_question_level"] = question_offset(state, kid["id"]) if kid else 0
+    view["level_offer"] = bool(
+        kid and str(state.get("level_offer") or "") == str(kid.get("id") or "")
+    )
     view["pal_motion"] = pal_motion_on(config)
     upcoming = next_kid(config, state)
     view["next_kid_name"] = upcoming["name"] if upcoming else ""
@@ -651,6 +663,7 @@ def store_game_session(state, session, status="playing", message=""):
         "secret": dict(session.secret),
         "age": int(session.age),
         "tries": int(old.get("tries") or 0) if same else 0,
+        "eased": bool(old.get("eased")) if same else False,
         "kid": str(old.get("kid") or "") if same else "",
     }
     return state
@@ -672,37 +685,124 @@ def _skill(state, kid_id, kind):
     return entry
 
 
+def _clamp_offset(value):
+    try:
+        offset = int(value)
+    except (TypeError, ValueError):
+        offset = 0
+    return max(SKILL_MIN, min(SKILL_MAX, offset))
+
+
+def _level_table(state):
+    table = state.get("question_level")
+    if not isinstance(table, dict):
+        table = {}
+        state["question_level"] = table
+    return table
+
+
+def _streak_table(state):
+    table = state.get("question_streak")
+    if not isinstance(table, dict):
+        table = {}
+        state["question_streak"] = table
+    return table
+
+
+def bind_question_levels(config, state):
+    """Copy each kid's saved level into state, and write a new level back onto the kid."""
+    table = _level_table(state)
+    for kid in config.get("kids") or []:
+        kid_id = str(kid.get("id") or "")
+        if not kid_id:
+            continue
+        if "question_level" in kid:
+            table[kid_id] = _clamp_offset(kid.get("question_level"))
+        else:
+            table[kid_id] = _clamp_offset(table.get(kid_id, 0))
+        kid["question_level"] = table[kid_id]
+    return state
+
+
+def question_offset(state, kid_id):
+    return _clamp_offset(_level_table(state).get(str(kid_id or ""), 0))
+
+
+def _write_offset(state, kid_id, offset, config=None):
+    kid_id = str(kid_id or "")
+    offset = _clamp_offset(offset)
+    if kid_id:
+        _level_table(state)[kid_id] = offset
+    if config is not None and kid_id:
+        for kid in config.get("kids") or []:
+            if str(kid.get("id") or "") == kid_id:
+                kid["question_level"] = offset
+    return offset
+
+
 def game_level(state, kid_id, kind, age):
-    """The age a game pitches its questions at: the kid's age, nudged by how they do."""
+    """The age the next question uses: this kid's age plus the level saved on them.
+
+    Math, reading, and the video-check questions share that one level.
+    """
     try:
         years = int(age)
     except (TypeError, ValueError):
         years = 7
-    try:
-        offset = int(_skill(state, kid_id, kind).get("offset") or 0)
-    except (TypeError, ValueError):
-        offset = 0
-    offset = max(SKILL_MIN, min(SKILL_MAX, offset))
-    return max(3, min(17, years + offset))
+    return max(3, min(17, years + question_offset(state, kid_id)))
 
 
-def note_game_result(state, kid_id, kind, tries):
-    """Step the questions up after a run of first-try wins, down after a hard round."""
-    entry = _skill(state, kid_id, kind)
-    offset = int(entry.get("offset") or 0)
-    streak = int(entry.get("streak") or 0)
+def note_game_result(state, kid_id, kind, tries, config=None):
+    """An easy run asks before questions get harder. A hard round gets easier.
+
+    tries is how many misses this round took. One or two misses stay on the
+    same level. The level is not raised here; the kid is asked first.
+    kind is unused: one level belongs to the kid, not to one subject.
+    """
+    kid_id = str(kid_id or "")
+    if not kid_id:
+        return state
     misses = max(0, int(tries or 0))
+    streaks = _streak_table(state)
+    try:
+        streak = int(streaks.get(kid_id) or 0)
+    except (TypeError, ValueError):
+        streak = 0
+    offset = question_offset(state, kid_id)
+    offer = str(state.get("level_offer") or "")
     if misses == 0:
         streak += 1
-        if streak >= SKILL_STREAK:
-            offset = min(SKILL_MAX, offset + 1)
+        if streak >= SKILL_STREAK and offer != kid_id and offset < SKILL_MAX:
+            state["level_offer"] = kid_id
             streak = 0
     else:
         streak = 0
+        if offer == kid_id:
+            state["level_offer"] = ""
         if misses >= SKILL_STRUGGLE_TRIES:
-            offset = max(SKILL_MIN, offset - 1)
-    entry["offset"] = offset
-    entry["streak"] = streak
+            _write_offset(state, kid_id, offset - 1, config)
+    streaks[kid_id] = streak
+    return state
+
+
+def accept_level_up(config, state, kid_id):
+    """The kid said yes to a harder question. Only a pending ask counts."""
+    kid_id = str(kid_id or "")
+    if not kid_id or str(state.get("level_offer") or "") != kid_id:
+        return state
+    _write_offset(state, kid_id, question_offset(state, kid_id) + 1, config)
+    state["level_offer"] = ""
+    _streak_table(state)[kid_id] = 0
+    return state
+
+
+def decline_level_up(state, kid_id):
+    """The kid wants to stay. Another easy run can ask again."""
+    kid_id = str(kid_id or "")
+    if str(state.get("level_offer") or "") == kid_id:
+        state["level_offer"] = ""
+    if kid_id:
+        _streak_table(state)[kid_id] = 0
     return state
 
 

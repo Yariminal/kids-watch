@@ -134,6 +134,12 @@ def _merge_state(raw, now):
     state["handoff"] = handoff
     if not isinstance(state.get("skill"), dict):
         state["skill"] = {}
+    if not isinstance(state.get("question_level"), dict):
+        state["question_level"] = {}
+    if not isinstance(state.get("question_streak"), dict):
+        state["question_streak"] = {}
+    if not isinstance(state.get("level_offer"), str):
+        state["level_offer"] = ""
     if not isinstance(state.get("game_recent"), list):
         state["game_recent"] = []
     return state
@@ -719,7 +725,7 @@ def _game_listen(store, args):
             )
             return config, state, [], still_counting(config, state)
         result = game_check(session, {"transcript": transcript})
-        state, effects = _finish_game_check(state, result)
+        state, effects = _finish_game_check(config, state, result)
         return config, state, effects, still_counting(config, state)
 
     try:
@@ -732,15 +738,19 @@ def _game_listen(store, args):
     return 0
 
 
-def _finish_game_check(state, result):
+def _finish_game_check(config, state, result):
     """Apply a puzzle check result; bank earned time on success."""
     session = watchlib.session_from_game(state.get("game"))
     if session is None:
         raise watchlib.CommandError("Start a game first")
     played = state.get("game") or {}
     if result.get("ok"):
+        tries = int(played.get("tries") or 0)
+        # A round that already dropped a level must not drop it again.
+        if played.get("eased") and tries >= watchlib.SKILL_STRUGGLE_TRIES:
+            tries = 1
         watchlib.note_game_result(
-            state, played.get("kid") or "", session.kind, played.get("tries") or 0
+            state, played.get("kid") or "", session.kind, tries, config
         )
         granted = watchlib.apply_game_reward(state, session.reward_sec)
         mins = max(1, round(granted / 60)) if granted else 0
@@ -762,10 +772,17 @@ def _finish_game_check(state, result):
         state, session, status="try_again", message=result.get("message") or "Try again"
     )
     # A miss counts toward easier questions next time. An empty answer or
-    # silence does not.
+    # silence does not. One or two misses stay on this level.
     if not result.get("skip"):
         state["game"]["tries"] = int(state["game"].get("tries") or 0) + 1
-    if result.get("transcript"):
+        tries = int(state["game"]["tries"])
+        if tries >= watchlib.SKILL_STRUGGLE_TRIES and not state["game"].get("eased"):
+            watchlib.note_game_result(
+                state, played.get("kid") or "", session.kind, tries, config
+            )
+            state["game"]["eased"] = True
+            state["game"]["message"] = "Let's try an easier one."
+    if result.get("transcript") and not state["game"].get("eased"):
         state["game"]["message"] = result["message"]
     return state, []
 
@@ -789,6 +806,8 @@ def dispatch(store, args):
 
     def mutate(config, state):
         effects = []
+        watchlib.bind_question_levels(config, state)
+        player = watchlib.active_kid(config, state) or {}
         if cmd == "set-pin":
             watchlib.set_pin(config, _pin(), _new_pin())
         elif cmd == "add-kid":
@@ -844,7 +863,6 @@ def dispatch(store, args):
             from games import start as game_start, get as game_get
             if game_get(kind) is None:
                 raise watchlib.CommandError("Choose math or reading")
-            player = watchlib.active_kid(config, state) or {}
             level = watchlib.game_level(
                 state, player.get("id") or "", kind, _game_age(config, state)
             )
@@ -859,7 +877,7 @@ def dispatch(store, args):
             from games import check as game_check
             answer = args[1] if len(args) > 1 else ""
             result = game_check(session, {"answer": answer})
-            state, more = _finish_game_check(state, result)
+            state, more = _finish_game_check(config, state, result)
             effects.extend(more)
         elif cmd == "game-score-text":
             # Test / fallback path: score a reading attempt from typed text.
@@ -869,10 +887,26 @@ def dispatch(store, args):
             from games import check as game_check
             text = " ".join(args[1:]) if len(args) > 1 else ""
             result = game_check(session, {"transcript": text})
-            state, more = _finish_game_check(state, result)
+            state, more = _finish_game_check(config, state, result)
             effects.extend(more)
         elif cmd == "game-cancel":
             watchlib.clear_game(state, message="")
+        elif cmd == "level-yes":
+            if not player.get("id"):
+                raise watchlib.CommandError("Add a kid first")
+            watchlib.accept_level_up(config, state, player.get("id"))
+        elif cmd == "level-not-yet":
+            watchlib.decline_level_up(state, player.get("id") or "")
+        elif cmd == "question-easy":
+            if not player.get("id"):
+                raise watchlib.CommandError("Add a kid first")
+            watchlib.note_game_result(state, player.get("id"), "questions", 0, config)
+        elif cmd == "question-hard":
+            if not player.get("id"):
+                raise watchlib.CommandError("Add a kid first")
+            watchlib.note_game_result(
+                state, player.get("id"), "questions", watchlib.SKILL_STRUGGLE_TRIES, config
+            )
         elif cmd == "challenge-dismiss":
             watchlib.dismiss_challenge(state)
         else:

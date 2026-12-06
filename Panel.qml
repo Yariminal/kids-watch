@@ -158,6 +158,10 @@ Panel {
     if (_page === "pin") return items
     if (_page === "games") {
       var playing = _game.kind && (_game.status === "playing" || _game.status === "try_again" || _game.status === "listening")
+      if (!playing && _state.level_offer) {
+        items.push({ id: "level-yes", label: strings.t("level.yes"), value: "", quiet: false })
+        items.push({ id: "level-not-yet", label: strings.t("level.notYet"), value: "", quiet: true })
+      }
       if (!playing) {
         items.push({ id: "game-math", label: _game.status === "won" ? strings.t("games.another") : strings.t("games.math"), value: "", quiet: false })
         items.push({ id: "game-reading", label: strings.t("games.reading"), value: "", quiet: false })
@@ -208,6 +212,10 @@ Panel {
       return items
     }
     if (_page === "" && _state.armed) {
+      if (_state.level_offer) {
+        items.push({ id: "level-yes", label: strings.t("level.yes"), value: "", quiet: false })
+        items.push({ id: "level-not-yet", label: strings.t("level.notYet"), value: "", quiet: true })
+      }
       items.push({ id: "games", label: strings.t("action.games"), value: "", quiet: false })
       if (_state.kid_count > 1) items.push({ id: "end", label: strings.t("action.done"), value: "", quiet: false })
       items.push({ id: "parent", label: strings.t("action.parent"), value: "", quiet: true })
@@ -316,6 +324,8 @@ Panel {
     } else if (id === "game-submit") submitGameAnswer()
     else if (id === "game-listen") enqueue(["game-listen"], ({}), "game-listen")
     else if (id === "game-listening") return
+    else if (id === "level-yes") enqueue(["level-yes"], ({}), "level")
+    else if (id === "level-not-yet") enqueue(["level-not-yet"], ({}), "level")
     else if (id === "turn-lock") enqueue(["set-choice", "turn_lock", state.turn_lock === false ? "on" : "off"], envPin(), "choice")
     else if (id === "pal-motion") enqueue(["set-choice", "pal_motion", state.pal_motion === false ? "on" : "off"], envPin(), "choice")
     else if (id === "end") enqueue(["end-turn"], ({}), "end-turn")
@@ -725,6 +735,18 @@ Panel {
           }
 
           Text {
+            visible: root.page === "" && root.state.level_offer === true
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: strings.t("level.ask")
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+
+          Text {
             visible: root.page === "" && root.earnedLeft > 0
             width: parent.width
             textFormat: Text.PlainText
@@ -753,9 +775,21 @@ Panel {
             property int storyPx: Math.max(Style.font.display, Style.font.title + 8)
             property bool readingStory: root.game.kind === "reading" && !!(root.game.prompt && root.game.prompt.length)
 
+            Text {
+              visible: root.state.level_offer === true && !root.gamePlaying
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              text: strings.t("level.ask")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+
             Pal {
               id: gamePal
-              width: readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
+              width: gameColumn.readingStory ? Math.max(28, Math.round(gameColumn.storyPx * 0.85)) : Style.space(36)
               height: width
               shape: root.activeShape
               motion: root.palMotion && root.page === "games"

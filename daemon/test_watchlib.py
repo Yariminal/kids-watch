@@ -1199,39 +1199,58 @@ class QuestionBank(unittest.TestCase):
         self.assertEqual(watchlib.listen_seconds("word " * 14), 19)
         self.assertEqual(watchlib.listen_seconds("word " * 80), 30)
 
-    def test_first_try_wins_step_up_and_a_hard_round_steps_down(self):
+    def test_an_easy_run_asks_and_a_hard_round_steps_down(self):
         state = watchlib.default_state(at(9))
+        config = armed_config()
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
         for _ in range(watchlib.SKILL_STREAK - 1):
-            watchlib.note_game_result(state, "sam", "math", 0)
+            watchlib.note_game_result(state, "sam", "math", 0, config)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
-        watchlib.note_game_result(state, "sam", "math", 0)
-        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 8)
-        # Reading and the other kid are separate.
+        self.assertEqual(state["level_offer"], "")
+        watchlib.note_game_result(state, "sam", "math", 0, config)
+        self.assertEqual(state["level_offer"], "sam")
+        # Asking does not raise the level. Math and reading share it.
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
         self.assertEqual(watchlib.game_level(state, "sam", "reading", 7), 7)
         self.assertEqual(watchlib.game_level(state, "jo", "math", 10), 10)
+        watchlib.decline_level_up(state, "sam")
+        self.assertEqual(state["level_offer"], "")
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
+        for _ in range(watchlib.SKILL_STREAK):
+            watchlib.note_game_result(state, "sam", "math", 0, config)
+        self.assertEqual(state["level_offer"], "sam")
+        watchlib.accept_level_up(config, state, "sam")
+        self.assertEqual(state["level_offer"], "")
+        self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 8)
+        self.assertEqual(watchlib.game_level(state, "sam", "reading", 7), 8)
+        self.assertEqual(watchlib.question_offset(state, "jo"), 0)
+        sam = next(kid for kid in config["kids"] if kid["id"] == "sam")
+        self.assertEqual(sam["question_level"], 1)
 
         # One miss breaks the run and does not step down.
-        watchlib.note_game_result(state, "sam", "math", 0)
-        watchlib.note_game_result(state, "sam", "math", 1)
-        watchlib.note_game_result(state, "sam", "math", 0)
-        watchlib.note_game_result(state, "sam", "math", 0)
+        watchlib.note_game_result(state, "sam", "math", 0, config)
+        watchlib.note_game_result(state, "sam", "math", 1, config)
+        watchlib.note_game_result(state, "sam", "math", 0, config)
+        watchlib.note_game_result(state, "sam", "math", 0, config)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 8)
-        watchlib.note_game_result(state, "sam", "math", watchlib.SKILL_STRUGGLE_TRIES)
+        watchlib.note_game_result(state, "sam", "math", watchlib.SKILL_STRUGGLE_TRIES, config)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7)
+        self.assertEqual(sam["question_level"], 0)
 
         for _ in range(40):
-            watchlib.note_game_result(state, "sam", "math", 9)
+            watchlib.note_game_result(state, "sam", "math", 9, config)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MIN)
         for _ in range(40):
-            watchlib.note_game_result(state, "sam", "math", 0)
+            watchlib.note_game_result(state, "sam", "math", 0, config)
+            if state.get("level_offer") == "sam":
+                watchlib.accept_level_up(config, state, "sam")
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MAX)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 17), 17)
         self.assertEqual(watchlib.game_level(state, "tiny", "math", 1), 3)
-        # A new day keeps what a kid has shown they can do.
-        config = armed_config()
+        # A new day keeps the level saved on the kid.
         state, _effects, _counting = watchlib.apply_tick(config, state, UNLOCKED, at(9, day=23), 1)
         self.assertEqual(watchlib.game_level(state, "sam", "math", 7), 7 + watchlib.SKILL_MAX)
+        self.assertEqual(sam["question_level"], watchlib.SKILL_MAX)
 
     def test_game_commands_track_misses_and_raise_the_level(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1264,7 +1283,8 @@ class QuestionBank(unittest.TestCase):
             self.assertNotIn("tries", public)
             self.assertNotIn("secret", public)
             self.assertEqual(kids_watch.dispatch(store, ["game-answer", game["secret"]["answer"]]), 0)
-            self.assertEqual(internal()["skill"]["sam"]["math"], {"offset": 0, "streak": 0})
+            self.assertEqual(internal()["question_level"]["sam"], 0)
+            self.assertEqual(internal()["level_offer"], "")
 
             seen = [game["prompt"]]
             for _ in range(watchlib.SKILL_STREAK):
@@ -1276,9 +1296,29 @@ class QuestionBank(unittest.TestCase):
                 self.assertEqual(
                     kids_watch.dispatch(store, ["game-answer", game["secret"]["answer"]]), 0
                 )
-            self.assertEqual(internal()["skill"]["sam"]["math"]["offset"], 1)
+            self.assertEqual(internal()["level_offer"], "sam")
+            self.assertEqual(internal()["question_level"]["sam"], 0)
+            config = json.loads(Path(tmp, ".config/kids-watch/config.json").read_text())
+            self.assertEqual(config["kids"][0]["question_level"], 0)
+            self.assertEqual(kids_watch.dispatch(store, ["level-not-yet"]), 0)
+            self.assertEqual(internal()["level_offer"], "")
+            self.assertEqual(internal()["question_level"]["sam"], 0)
+            for _ in range(watchlib.SKILL_STREAK):
+                self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
+                game = internal()["game"]
+                self.assertEqual(
+                    kids_watch.dispatch(store, ["game-answer", game["secret"]["answer"]]), 0
+                )
+            self.assertEqual(internal()["level_offer"], "sam")
+            self.assertEqual(kids_watch.dispatch(store, ["level-yes"]), 0)
+            self.assertEqual(internal()["level_offer"], "")
+            self.assertEqual(internal()["question_level"]["sam"], 1)
+            config = json.loads(Path(tmp, ".config/kids-watch/config.json").read_text())
+            self.assertEqual(config["kids"][0]["question_level"], 1)
             self.assertEqual(kids_watch.dispatch(store, ["game-start", "math"]), 0)
             self.assertEqual(internal()["game"]["age"], 8)
+            self.assertEqual(kids_watch.dispatch(store, ["question-hard"]), 0)
+            self.assertEqual(internal()["question_level"]["sam"], 0)
             self.assertLessEqual(len(internal()["game_recent"]), watchlib.GAME_RECENT)
 
 

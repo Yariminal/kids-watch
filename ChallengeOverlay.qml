@@ -7,11 +7,21 @@ import qs.Ui
 import "ChallengeBank.js" as Bank
 
 // Full-screen question box while a video is paused for a check.
+// Five separate Escape presses close it. A held key repeats and must not
+// count, and nothing on screen mentions that shortcut. One press is not enough.
 Item {
   id: root
 
   property string home: Quickshell.env("HOME")
   property var state: ({})
+  property int escapeCount: 0
+  property bool leaving: false
+  // The page that five Esc presses left. A video id is optional.
+  property bool heldOff: false
+  property string heldId: ""
+  property string heldTitle: ""
+  property string heldPlayer: ""
+  property bool heldBlank: false
   property int index: 0
   property var question: ({})
   property var choiceList: []
@@ -36,10 +46,22 @@ Item {
     return isFinite(n) && n > 0 ? Math.round(n) : 6
   }
   readonly property string roundKey: phase + ":" + challengeId + ":" + nonce
+  readonly property string pageTitle: plain((state && state.live_title) || (state && state.video && state.video.title) || "")
+  readonly property string pagePlayer: String((state && (state.live_player || state.player || state.held_player)) || "")
+  readonly property bool heldHere: {
+    if (!heldOff) return false
+    if (heldId && challengeId === heldId) return true
+    if (heldTitle && pageTitle === heldTitle) return true
+    // The page had no name. The same player, still without a different title, stays closed.
+    if (heldBlank && heldPlayer && pagePlayer === heldPlayer && (!challengeId || !pageTitle || pageTitle === heldTitle)) return true
+    if (heldBlank && !heldPlayer && !challengeId && !pageTitle) return true
+    return false
+  }
   readonly property bool active: (phase === "play" || phase === "ok" || phase === "nok")
     && !sessionLocked
     && !turnGate
     && !(state && state.armed === false)
+    && !heldHere
     && dismissedKey !== roundKey
   readonly property string reason: plain((state && state.video && state.video.reason) || "")
 
@@ -114,8 +136,6 @@ Item {
     if (phase !== "ok") okTimer.stop()
   }
 
-  onActiveChanged: if (active) Qt.callLater(function() { if (root.active) catcher.forceActiveFocus() })
-
   function answer(choiceIndex) {
     if (!active || phase !== "play" || inputLocked) return
     var choice = choiceList[choiceIndex]
@@ -135,14 +155,26 @@ Item {
   }
 
   function leave() {
-    // Hide first. The daemon then forgets this page so a reboot, or the
-    // next tick, does not put the box back.
+    if (leaving) return
+    leaving = true
+    escapeCount = 0
+    heldId = challengeId
+    heldTitle = pageTitle
+    heldPlayer = pagePlayer
+    heldBlank = !heldId && !heldTitle
+    heldOff = true
+    // Hide first. The daemon remembers this page, video id or not, so the
+    // next tick and a reboot do not put the box back.
     dismiss()
     if (!leaveProc.running) leaveProc.running = true
   }
 
   onStateChanged: sync()
   Component.onCompleted: sync()
+  onActiveChanged: {
+    if (active) Qt.callLater(function() { if (root.active) catcher.forceActiveFocus() })
+    else escapeCount = 0
+  }
 
   Timer {
     id: nextTimer
@@ -162,6 +194,7 @@ Item {
   Process {
     id: leaveProc
     command: ["python3", root.home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py", "challenge-dismiss"]
+    onExited: root.leaving = false
   }
 
   OverlayWindow {
@@ -212,10 +245,15 @@ Item {
         focus: true
         Keys.onPressed: function(event) {
           if (event.key === Qt.Key_Escape) {
-            root.leave()
+            if (!event.isAutoRepeat) {
+              root.escapeCount += 1
+              if (root.escapeCount >= 5) root.leave()
+            }
             event.accepted = true
             return
           }
+          if (!event.isAutoRepeat)
+            root.escapeCount = 0
           if (root.phase === "nok" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
             root.dismiss()
             event.accepted = true
@@ -379,17 +417,6 @@ Item {
               }
             }
           }
-        }
-
-        Button {
-          visible: root.phase === "play"
-          width: parent.width
-          fontSize: Commons.Style.font.heading
-          fontFamily: Commons.Style.font.family
-          foreground: Commons.Color.menu.text
-          bordered: true
-          text: strings.t("challenge.leave")
-          onClicked: root.leave()
         }
 
         Button {

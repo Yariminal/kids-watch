@@ -1435,6 +1435,128 @@ class QuestionBox(unittest.TestCase):
         self.assertEqual(state["challenge"], "")
         self.assertFalse(any(effect.get("type") == "pause" for effect in effects))
 
+    def test_leaving_an_unrecognized_page_keeps_the_box_down(self):
+        """Five Esc closes the box for a site that was never a video."""
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium"
+        state["live_playing"] = True
+        state["live_player"] = state["player"]
+        state["live_title"] = "PBS Kids"
+        state["live_youtube"] = True
+        state["video"] = {
+            "id": "",
+            "title": "PBS Kids",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["challenge"] = "play"
+        state["challenge_id"] = ""
+        state["challenge_until"] = 10**12
+        watchlib.dismiss_challenge(state)
+        self.assertEqual(state["challenge"], "")
+        self.assertFalse(state["challenge_dismissed"]["id"])
+        self.assertEqual(state["challenge_dismissed"]["title"], "PBS Kids")
+        # The next ticks still think a video might be playing, and may even
+        # attach an id, but the title is the same site.
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium"
+        state["live_title"] = "PBS Kids"
+        state["video"]["status"] = "checking"
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "")
+        self.assertFalse(any(effect.get("type") == "pause" for effect in effects))
+        state["video"] = {
+            "id": "wrongid1234",
+            "title": "PBS Kids",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "")
+        self.assertFalse(any(effect.get("type") == "pause" for effect in effects))
+
+    def test_an_unnamed_page_stays_closed_until_a_different_one(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["playing"] = True
+        state["player"] = "org.mpris.MediaPlayer2.chromium"
+        state["live_playing"] = True
+        state["live_player"] = state["player"]
+        state["live_title"] = ""
+        state["live_youtube"] = True
+        state["video"] = {
+            "id": "",
+            "title": "",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["challenge"] = "play"
+        state["challenge_until"] = 10**12
+        watchlib.dismiss_challenge(state)
+        self.assertTrue(state["challenge_dismissed"]["blank"])
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium"
+        state["video"]["status"] = "checking"
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "")
+        self.assertFalse(any(effect.get("type") == "pause" for effect in effects))
+        # The same playback can pick up a title and a wrong id. Still closed.
+        state["live_title"] = "PBS Kids"
+        state["live_player"] = "org.mpris.MediaPlayer2.chromium"
+        state["video"] = {
+            "id": "wrongid1234",
+            "title": "PBS Kids",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "")
+        state["live_title"] = "A second film"
+        state["video"] = {
+            "id": "zzzzzzzzzzz",
+            "title": "A second film",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state, effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["challenge"], "play")
+        self.assertEqual(state["challenge_id"], "zzzzzzzzzzz")
+
     def test_a_different_video_can_still_be_checked_after_leaving(self):
         config = armed_config()
         state = self._checking()

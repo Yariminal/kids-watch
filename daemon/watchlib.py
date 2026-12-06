@@ -759,24 +759,86 @@ def _clear_challenge(state):
     return state
 
 
-def _challenge_token(state, video_id):
-    video_id = str(video_id or "")
-    if video_id:
-        return "id:" + video_id
-    title = str(state.get("live_title") or (state.get("video") or {}).get("title") or "")
-    if title:
-        return "title:" + title
-    return "unknown"
+def _playback_identity(state, video_id=None):
+    """Id, title, and player for the page that is up. The id may be empty."""
+    if video_id is None:
+        video = state.get("video") if isinstance(state.get("video"), dict) else {}
+        video_id = video.get("id") or ""
+    video = state.get("video") if isinstance(state.get("video"), dict) else {}
+    title = str(state.get("live_title") or video.get("title") or "")
+    player = str(state.get("live_player") or state.get("held_player") or state.get("player") or "")
+    return str(video_id or ""), title, player
+
+
+def _remember_page(state):
+    """Remember the page that was left. A video id is not required."""
+    video_id, title, player = _playback_identity(state)
+    state["challenge_dismissed"] = {
+        "id": video_id,
+        "title": title,
+        "player": player,
+        "blank": not video_id and not title,
+    }
+    return state
+
+
+def _dismissal_record(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith("id:"):
+        return {"id": raw[3:], "title": "", "player": "", "blank": False}
+    if raw.startswith("title:"):
+        return {"id": "", "title": raw[6:], "player": "", "blank": False}
+    # "unknown" and anything else: a page we could not name.
+    return {"id": "", "title": "", "player": "", "blank": True}
 
 
 def _dismissal_covers(state, video_id):
-    dismissed = str(state.get("challenge_dismissed") or "")
-    if not dismissed:
+    """True when this playback is the page that was already left.
+
+    The page does not have to be a YouTube video. A title or the browser
+    that is playing is enough, and a video id that shows up later for that
+    same title is still the same page.
+    """
+    record = _dismissal_record(state.get("challenge_dismissed"))
+    if record is None:
         return False
-    if dismissed == _challenge_token(state, video_id):
+    cur_id, cur_title, cur_player = _playback_identity(state, video_id)
+    stored_id = str(record.get("id") or "")
+    stored_title = str(record.get("title") or "")
+    stored_player = str(record.get("player") or "")
+    if stored_id and cur_id == stored_id:
         return True
-    title = str(state.get("live_title") or (state.get("video") or {}).get("title") or "")
-    return bool(title) and dismissed == "title:" + title
+    if stored_title and cur_title == stored_title:
+        return True
+    blank = bool(record.get("blank")) or (not stored_id and not stored_title)
+    if not blank:
+        if cur_id and stored_id and cur_id != stored_id:
+            return False
+        if cur_title and stored_title and cur_title != stored_title:
+            return False
+        # A tick with no id and no title is not proof of a new page.
+        return True
+    # Nothing named the page when it was left.
+    if not cur_id:
+        if cur_title and not stored_title:
+            record["title"] = cur_title
+            record["blank"] = False
+            state["challenge_dismissed"] = record
+        return True
+    same_player = bool(stored_player) and cur_player == stored_player
+    if same_player and (not cur_title or not stored_title or cur_title == stored_title):
+        record["id"] = cur_id
+        if cur_title:
+            record["title"] = cur_title
+        record["blank"] = False
+        state["challenge_dismissed"] = record
+        return True
+    if stored_title and cur_title == stored_title:
+        return True
+    return False
 
 
 def _play_expired(state):
@@ -800,9 +862,12 @@ def _abandon_open_check(state):
 
 
 def dismiss_challenge(state):
-    """Close the question box. The same page does not open it again."""
-    video = state.get("video") if isinstance(state.get("video"), dict) else {}
-    state["challenge_dismissed"] = _challenge_token(state, video.get("id") or "")
+    """Close the question box. The same page does not open it again.
+
+    The page may be a site that was never a video. Title and player are
+    enough to recognise it when there is no video id.
+    """
+    _remember_page(state)
     return _abandon_open_check(state)
 
 
@@ -819,7 +884,7 @@ def release_stuck_quiz(state):
         _clear_challenge(state)
     if not stuck:
         return state
-    state["challenge_dismissed"] = _challenge_token(state, video.get("id") or "")
+    _remember_page(state)
     if video.get("status") == "checking":
         video["status"] = "idle"
         video["reason"] = ""
@@ -972,13 +1037,15 @@ def apply_tick(config, state, signals, now, elapsed):
     # A question round has a deadline. When it passes, stop asking and do not
     # open the same page again. The 180 seconds are not refreshed each tick.
     if _play_expired(state):
-        state["challenge_dismissed"] = _challenge_token(state, video_id)
+        _remember_page(state)
         _abandon_open_check(state)
         video = state.get("video") or _empty_video()
         video_id = video.get("id") or ""
     if state.get("challenge_dismissed") and not _dismissal_covers(state, video_id):
         state["challenge_dismissed"] = ""
     dismissed = _dismissal_covers(state, video_id)
+    if dismissed and (state.get("challenge") or "") in ("play", "ok", "nok"):
+        _clear_challenge(state)
     allowed = video_id in (config.get("allowed_videos") or [])
     status = video.get("status")
     video_title = video.get("title") or ""
@@ -1015,7 +1082,7 @@ def apply_tick(config, state, signals, now, elapsed):
         if status == "checking" and video_id and state.get("held_id") != video_id:
             state["held_id"] = video_id
             _open_challenge(state, "play", video_id, 180)
-        elif status == "blocked" and video_id:
+        elif status == "blocked" and video_id and not dismissed:
             if not was_playing:
                 state["challenge"] = ""
             _open_challenge(state, "nok", video_id, 8)

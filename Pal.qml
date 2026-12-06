@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // Toy cutout. One thick side-view piece in a 100-unit box, with a slab edge
 // so a turn reads as a solid. Balls stay round and roll their seams.

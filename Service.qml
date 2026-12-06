@@ -47,6 +47,10 @@ Item {
     state: root.state
   }
 
+  Notice {
+    state: root.state
+  }
+
   Component.onCompleted: boot.running = true
 
   Process {

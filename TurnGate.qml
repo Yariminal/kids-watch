@@ -17,6 +17,7 @@ Item {
   property bool released: false
   property bool submitting: false
   property bool dismissing: false
+  property int waveToken: 0
 
   property string home: Quickshell.env("HOME")
   readonly property string cli: home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py"
@@ -80,7 +81,11 @@ Item {
       escapeCount = 0
       wrong = false
       passwordField.text = ""
-      Qt.callLater(function() { if (root.waiting) passwordField.forceActiveFocus() })
+      Qt.callLater(function() {
+        if (!root.waiting) return
+        passwordField.forceActiveFocus()
+        root.waveToken = root.waveToken + 1
+      })
     } else {
       passwordField.text = ""
       gate.environment = ({})
@@ -183,6 +188,15 @@ Item {
         anchors.top: parent.top
         anchors.topMargin: card.contentTopInset
         spacing: Commons.Style.space(16)
+
+        Pal {
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: Commons.Style.space(56)
+          height: width
+          shape: String((root.state && root.state.active_kid_shape) || "pawn")
+          motion: !(root.state && root.state.pal_motion === false) && root.waiting
+          waveToken: root.waveToken
+        }
 
         Text {
           width: parent.width

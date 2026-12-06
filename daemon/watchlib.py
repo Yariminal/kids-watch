@@ -107,11 +107,17 @@ def default_state(now):
         "live_player": "",
         "live_playing": False,
         "live_title": "",
+        # True when the playing page might be a YouTube video. A known
+        # non-video page sets this false so the question box stays down.
+        "live_youtube": True,
         "challenge": "",
         "challenge_id": "",
         "challenge_until": 0,
         "challenge_nonce": 0,
         "challenge_playing": False,
+        # Set when the kid leaves, or when a check gives up. The same page
+        # does not open the question box again.
+        "challenge_dismissed": "",
         "session_locked": False,
         "announced": "",
         "decisions": {},
@@ -729,6 +735,166 @@ def apply_game_reward(state, reward_sec):
     return add_earned(state, reward_sec)
 
 
+def page_url_is_other(url):
+    """True when a page address is present and it is not a YouTube video."""
+    text = str(url or "").strip().lower()
+    if not text:
+        return False
+    if parse_video_id(text):
+        return False
+    return "youtube.com" not in text and "youtu.be" not in text
+
+
+def _not_a_video_page(youtube_open, live):
+    """A browser is playing something that is not a YouTube video."""
+    if page_url_is_other((live or {}).get("url")):
+        return True
+    return not youtube_open
+
+
+def _clear_challenge(state):
+    state["challenge"] = ""
+    state["challenge_id"] = ""
+    state["challenge_until"] = 0
+    return state
+
+
+def _playback_identity(state, video_id=None):
+    """Id, title, and player for the page that is up. The id may be empty."""
+    if video_id is None:
+        video = state.get("video") if isinstance(state.get("video"), dict) else {}
+        video_id = video.get("id") or ""
+    video = state.get("video") if isinstance(state.get("video"), dict) else {}
+    title = str(state.get("live_title") or video.get("title") or "")
+    player = str(state.get("live_player") or state.get("held_player") or state.get("player") or "")
+    return str(video_id or ""), title, player
+
+
+def _remember_page(state):
+    """Remember the page that was left. A video id is not required."""
+    video_id, title, player = _playback_identity(state)
+    state["challenge_dismissed"] = {
+        "id": video_id,
+        "title": title,
+        "player": player,
+        "blank": not video_id and not title,
+    }
+    return state
+
+
+def _dismissal_record(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith("id:"):
+        return {"id": raw[3:], "title": "", "player": "", "blank": False}
+    if raw.startswith("title:"):
+        return {"id": "", "title": raw[6:], "player": "", "blank": False}
+    # "unknown" and anything else: a page we could not name.
+    return {"id": "", "title": "", "player": "", "blank": True}
+
+
+def _dismissal_covers(state, video_id):
+    """True when this playback is the page that was already left.
+
+    The page does not have to be a YouTube video. A title or the browser
+    that is playing is enough, and a video id that shows up later for that
+    same title is still the same page.
+    """
+    record = _dismissal_record(state.get("challenge_dismissed"))
+    if record is None:
+        return False
+    cur_id, cur_title, cur_player = _playback_identity(state, video_id)
+    stored_id = str(record.get("id") or "")
+    stored_title = str(record.get("title") or "")
+    stored_player = str(record.get("player") or "")
+    if stored_id and cur_id == stored_id:
+        return True
+    if stored_title and cur_title == stored_title:
+        return True
+    blank = bool(record.get("blank")) or (not stored_id and not stored_title)
+    if not blank:
+        if cur_id and stored_id and cur_id != stored_id:
+            return False
+        if cur_title and stored_title and cur_title != stored_title:
+            return False
+        # A tick with no id and no title is not proof of a new page.
+        return True
+    # Nothing named the page when it was left.
+    if not cur_id:
+        if cur_title and not stored_title:
+            record["title"] = cur_title
+            record["blank"] = False
+            state["challenge_dismissed"] = record
+        return True
+    same_player = bool(stored_player) and cur_player == stored_player
+    if same_player and (not cur_title or not stored_title or cur_title == stored_title):
+        record["id"] = cur_id
+        if cur_title:
+            record["title"] = cur_title
+        record["blank"] = False
+        state["challenge_dismissed"] = record
+        return True
+    if stored_title and cur_title == stored_title:
+        return True
+    return False
+
+
+def _play_expired(state):
+    if (state.get("challenge") or "") != "play":
+        return False
+    deadline = float(state.get("challenge_until") or 0)
+    return deadline > 0 and time.time() >= deadline
+
+
+def _abandon_open_check(state):
+    """Stop questions on a check that did not finish. A block stays blocked."""
+    video = state.get("video") if isinstance(state.get("video"), dict) else _empty_video()
+    if video.get("status") == "checking":
+        video["status"] = "idle"
+        video["reason"] = ""
+        state["video"] = video
+    state["needs_check"] = False
+    state["held_id"] = ""
+    state["held_player"] = ""
+    return _clear_challenge(state)
+
+
+def dismiss_challenge(state):
+    """Close the question box. The same page does not open it again.
+
+    The page may be a site that was never a video. Title and player are
+    enough to recognise it when there is no video id.
+    """
+    _remember_page(state)
+    return _abandon_open_check(state)
+
+
+def release_stuck_quiz(state):
+    """Drop a question box that was still up when the daemon last stopped.
+
+    The same page does not start that quiz again after a reboot. A later,
+    different video can still be checked. Learning-game earnings stay.
+    """
+    video = state.get("video") if isinstance(state.get("video"), dict) else {}
+    phase = state.get("challenge") or ""
+    stuck = phase == "play" or video.get("status") == "checking"
+    if phase in ("play", "ok", "nok"):
+        _clear_challenge(state)
+    if not stuck:
+        return state
+    _remember_page(state)
+    if video.get("status") == "checking":
+        video["status"] = "idle"
+        video["reason"] = ""
+        state["video"] = video
+    state["needs_check"] = False
+    state["held_id"] = ""
+    state["held_player"] = ""
+    return state
+
+
 def _open_challenge(state, phase, video_id, seconds):
     """Show the question box, or the OK / NOK card, for this video."""
     video_id = video_id or ""
@@ -867,19 +1033,40 @@ def apply_tick(config, state, signals, now, elapsed):
 
     video = state.get("video") or _empty_video()
     video_id = video.get("id") or ""
+    live_title = state.get("live_title") or ""
+    # A question round has a deadline. When it passes, stop asking and do not
+    # open the same page again. The 180 seconds are not refreshed each tick.
+    if _play_expired(state):
+        _remember_page(state)
+        _abandon_open_check(state)
+        video = state.get("video") or _empty_video()
+        video_id = video.get("id") or ""
+    if state.get("challenge_dismissed") and not _dismissal_covers(state, video_id):
+        state["challenge_dismissed"] = ""
+    dismissed = _dismissal_covers(state, video_id)
+    if dismissed and (state.get("challenge") or "") in ("play", "ok", "nok"):
+        _clear_challenge(state)
     allowed = video_id in (config.get("allowed_videos") or [])
     status = video.get("status")
-    live_title = state.get("live_title") or ""
     video_title = video.get("title") or ""
     same_title = _same_title(video_title, live_title)
-    # Hold a new video until the check finishes, and keep a blocked one paused.
-    # A browser that just started playing is held even before its page is known.
+    # Hold a new YouTube video until the check finishes, and keep a blocked
+    # one paused. A browser that just started a YouTube video is held even
+    # before its page is known. A page that is not a video is left alone.
     can_enforce = is_armed and config.get("moderator") and config.get("enforce_video")
+    could_be_video = bool(video_id) or bool(state.get("live_youtube", True))
     identified_hold = video_id and not allowed and status in ("checking", "blocked") and same_title
-    # An allowed or already-ok video keeps playing. Anything else that just
-    # started, including a video whose page is not known yet, is held.
+    if dismissed and status == "checking":
+        identified_hold = False
+    # An allowed or already-ok video keeps playing. A new YouTube video whose
+    # page is not known yet is held. Other sites are not.
     playing_known_ok = (status == "ok" or allowed) and bool(video_id) and same_title
-    unknown_hold = bool(state.get("live_playing")) and not playing_known_ok
+    unknown_hold = (
+        bool(state.get("live_playing"))
+        and not playing_known_ok
+        and could_be_video
+        and not dismissed
+    )
     should_hold = can_enforce and (identified_hold or unknown_hold)
     was_playing = bool(state.get("challenge_playing"))
     now_playing = bool(state.get("playing") or state.get("live_playing"))
@@ -895,11 +1082,11 @@ def apply_tick(config, state, signals, now, elapsed):
         if status == "checking" and video_id and state.get("held_id") != video_id:
             state["held_id"] = video_id
             _open_challenge(state, "play", video_id, 180)
-        elif status == "blocked" and video_id:
+        elif status == "blocked" and video_id and not dismissed:
             if not was_playing:
                 state["challenge"] = ""
             _open_challenge(state, "nok", video_id, 8)
-        elif state.get("challenge") != "play":
+        elif state.get("challenge") != "play" and could_be_video and not dismissed:
             _open_challenge(state, "play", "", 180)
     elif handoff_pending(state):
         # A checked video waits for the next kid rather than playing behind the box.
@@ -916,11 +1103,13 @@ def apply_tick(config, state, signals, now, elapsed):
 
     # The player is paused for the whole check. Keep the questions up after
     # PlaybackStatus leaves "playing", and attach them once the page id arrives.
-    if can_enforce and status == "checking" and not now_playing and (video_id or state.get("held_player")):
-        if state.get("challenge") != "play":
+    if can_enforce and status == "checking" and not now_playing and not dismissed and (video_id or (could_be_video and state.get("held_player"))):
+        if video_id and state.get("challenge") != "play":
             _open_challenge(state, "play", video_id, 180)
-        elif video_id and not state.get("challenge_id"):
+        elif video_id and not state.get("challenge_id") and state.get("challenge") == "play":
             state["challenge_id"] = video_id
+        elif not video_id and state.get("challenge") != "play" and could_be_video:
+            _open_challenge(state, "play", "", 180)
         if video_id and state.get("held_player") and not state.get("held_id"):
             state["held_id"] = video_id
 
@@ -978,6 +1167,9 @@ def note_playback(state, video, moderate, youtube_open=True, live=None, windows=
     detected_title = str((video or {}).get("title") or "")
     trust_detected = bool(video and video.get("id")) and not _titles_disagree(detected_title, live_title)
     if live_playing and not trust_detected:
+        # A kids site, or any page that is not YouTube, is not a video check.
+        if _not_a_video_page(youtube_open, live):
+            return _clear_video(state)
         return _begin_unknown(state, live, moderate)
     if video and video.get("id"):
         return _adopt_video(state, video, moderate)
@@ -1366,7 +1558,11 @@ def playing_browser(players):
             continue
         if found is not None:
             return found
-        found = {"player": str(player.get("player") or ""), "title": str(player.get("title") or "")}
+        found = {
+            "player": str(player.get("player") or ""),
+            "title": str(player.get("title") or ""),
+            "url": str(player.get("url") or ""),
+        }
     return found
 
 

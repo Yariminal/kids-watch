@@ -473,6 +473,13 @@ def run_daemon(store):
     pending_since = 0
     store.log({"event": "start", "model": bool(model_binary() and store.model_path.is_file())})
 
+    def drop_stuck_quiz(config, state):
+        # A quiz saved from the last run must not cover the desktop again.
+        watchlib.release_stuck_quiz(state)
+        return config, state, [], False
+
+    store.update(drop_stuck_quiz)
+
     while not stop["flag"]:
         time.sleep(TICK_SEC)
         if stop["flag"]:
@@ -527,6 +534,13 @@ def run_daemon(store):
             state["live_player"] = live["player"] if live else ""
             state["live_playing"] = bool(live)
             state["live_title"] = live["title"] if live else ""
+            page_url = str(live.get("url") or "") if live else ""
+            if watchlib.page_url_is_other(page_url):
+                state["live_youtube"] = False
+            elif live and watchlib.parse_video_id(page_url):
+                state["live_youtube"] = True
+            else:
+                state["live_youtube"] = bool(youtube_open)
             if moderate:
                 state = watchlib.reuse_decision(
                     state, watchlib.judge_age(config, state), config.get("allowed_videos") or []
@@ -859,6 +873,8 @@ def dispatch(store, args):
             effects.extend(more)
         elif cmd == "game-cancel":
             watchlib.clear_game(state, message="")
+        elif cmd == "challenge-dismiss":
+            watchlib.dismiss_challenge(state)
         else:
             raise watchlib.CommandError(f"Unknown command {cmd}")
         return config, state, effects, still_counting(config, state)

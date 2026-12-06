@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons as Commons
 import qs.Ui
@@ -9,6 +10,7 @@ import "ChallengeBank.js" as Bank
 Item {
   id: root
 
+  property string home: Quickshell.env("HOME")
   property var state: ({})
   property int index: 0
   property var question: ({})
@@ -132,6 +134,13 @@ Item {
     okTimer.stop()
   }
 
+  function leave() {
+    // Hide first. The daemon then forgets this page so a reboot, or the
+    // next tick, does not put the box back.
+    dismiss()
+    if (!leaveProc.running) leaveProc.running = true
+  }
+
   onStateChanged: sync()
   Component.onCompleted: sync()
 
@@ -148,6 +157,11 @@ Item {
     id: okTimer
     interval: 2200
     onTriggered: root.dismiss()
+  }
+
+  Process {
+    id: leaveProc
+    command: ["python3", root.home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py", "challenge-dismiss"]
   }
 
   OverlayWindow {
@@ -197,7 +211,12 @@ Item {
         anchors.fill: parent
         focus: true
         Keys.onPressed: function(event) {
-          if (root.phase === "nok" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Escape)) {
+          if (event.key === Qt.Key_Escape) {
+            root.leave()
+            event.accepted = true
+            return
+          }
+          if (root.phase === "nok" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
             root.dismiss()
             event.accepted = true
             return
@@ -360,6 +379,17 @@ Item {
               }
             }
           }
+        }
+
+        Button {
+          visible: root.phase === "play"
+          width: parent.width
+          fontSize: Commons.Style.font.heading
+          fontFamily: Commons.Style.font.family
+          foreground: Commons.Color.menu.text
+          bordered: true
+          text: strings.t("challenge.leave")
+          onClicked: root.leave()
         }
 
         Button {

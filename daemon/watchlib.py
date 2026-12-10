@@ -16,6 +16,9 @@ MAX_NAME = 24
 LOCK_GRACE_SEC = 15
 # A stall or a sleep must not be billed as screen time.
 MAX_ELAPSED_SEC = 3
+# A playing page with no YouTube id can be checked only this long. A game
+# ad never grows an id, so the check ends instead of staying on "checking".
+UNKNOWN_CHECK_SEC = 12
 # The password box used to give up after this many seconds when a real lock
 # never appeared. It now stays up until the password is entered, or Escape
 # is pressed five times. Tests still wait past this so the clock cannot
@@ -102,6 +105,10 @@ def default_state(now):
         "playing": False,
         "player": "",
         "needs_check": False,
+        # When a playing page has no YouTube id yet. Cleared once an id
+        # arrives, the page is left, or the check gives up.
+        "unknown_since": 0,
+        "unknown_gave_up": False,
         "held_id": "",
         "held_player": "",
         "live_player": "",
@@ -849,7 +856,41 @@ def _not_a_video_page(youtube_open, live):
     """A browser is playing something that is not a YouTube video."""
     if page_url_is_other((live or {}).get("url")):
         return True
+    if on_game_page(live, None, None, None):
+        return True
     return not youtube_open
+
+
+def _game_text(text):
+    """Poki's own page title ends in "| Poki". An ad title does not."""
+    folded = str(text or "").strip().lower()
+    if not folded:
+        return False
+    if "poki.com" in folded:
+        return True
+    return folded.endswith("| poki") or "| poki -" in folded
+
+
+def on_game_page(live, video, windows, active=None):
+    """True when the page on screen is a game, including while an ad plays.
+
+    The ad can change the player title and can even be a YouTube file.
+    The tab is still the game, so it is not a video check. A YouTube
+    watch page in front is not a game, even if a game is open behind it.
+    """
+    live = live or {}
+    if _game_text(live.get("url")) or _game_text(live.get("title")):
+        return True
+    if isinstance(video, dict) and (_game_text(video.get("title")) or _game_text(video.get("url"))):
+        return True
+    if _is_browser_window(active) and _game_text(active.get("title")):
+        return True
+    browsers = [window for window in (windows or []) if _is_browser_window(window)]
+    if browsers and all(_game_text(window.get("title")) for window in browsers) and not any(
+        _window_is_youtube(window) for window in browsers
+    ):
+        return True
+    return False
 
 
 def _clear_challenge(state):
@@ -946,6 +987,37 @@ def _play_expired(state):
         return False
     deadline = float(state.get("challenge_until") or 0)
     return deadline > 0 and time.time() >= deadline
+
+
+def _end_idless_check_if_due(state, now=None):
+    """End a check that still has no YouTube id after a short wait."""
+    video = state.get("video") if isinstance(state.get("video"), dict) else {}
+    if video.get("id") or video.get("status") != "checking":
+        return False
+    now = time.time() if now is None else float(now)
+    started = float(state.get("unknown_since") or 0)
+    if started <= 0:
+        state["unknown_since"] = now
+        return False
+    if now - started < UNKNOWN_CHECK_SEC:
+        return False
+    finish_idless_check(state)
+    return True
+
+
+def finish_idless_check(state):
+    """A check with no YouTube id is over. It must not stay on checking."""
+    state["unknown_gave_up"] = True
+    state["unknown_since"] = 0
+    video = state.get("video") if isinstance(state.get("video"), dict) else _empty_video()
+    if not video.get("id") and video.get("status") == "checking":
+        video["status"] = "idle"
+        video["reason"] = ""
+        state["video"] = video
+    state["needs_check"] = False
+    if (state.get("challenge") or "") == "play" and not (state.get("challenge_id") or ""):
+        _clear_challenge(state)
+    return state
 
 
 def _abandon_open_check(state):
@@ -1146,6 +1218,9 @@ def apply_tick(config, state, signals, now, elapsed):
     dismissed = _dismissal_covers(state, video_id)
     if dismissed and (state.get("challenge") or "") in ("play", "ok", "nok"):
         _clear_challenge(state)
+    if _end_idless_check_if_due(state):
+        video = state.get("video") or _empty_video()
+        video_id = video.get("id") or ""
     allowed = video_id in (config.get("allowed_videos") or [])
     status = video.get("status")
     video_title = video.get("title") or ""
@@ -1155,6 +1230,10 @@ def apply_tick(config, state, signals, now, elapsed):
     # before its page is known. A page that is not a video is left alone.
     can_enforce = is_armed and config.get("moderator") and config.get("enforce_video")
     could_be_video = bool(video_id) or bool(state.get("live_youtube", True))
+    # A check that found no YouTube id is over. Do not open it again on the
+    # same playback. A later page that does have an id is still checked.
+    if state.get("unknown_gave_up") and not video_id:
+        could_be_video = False
     identified_hold = video_id and not allowed and status in ("checking", "blocked") and same_title
     if dismissed and status == "checking":
         identified_hold = False
@@ -1244,19 +1323,24 @@ def _warn_crossing(effects, state, key, remaining, marks):
             effects.append({"type": "notify", "title": "Kids Watch", "body": body, "critical": critical})
 
 
-def note_playback(state, video, moderate, youtube_open=True, live=None, windows=None):
+def note_playback(state, video, moderate, youtube_open=True, live=None, windows=None, active=None):
     """video is {id, title, player, playing} or None.
 
     youtube_open is false once no browser window is on YouTube, even if a
     paused player is still listed. windows is the compositor's client list,
     or None when that list is unknown. live is {player, title} while a
-    browser is playing.
+    browser is playing. active is the focused window, if the compositor
+    answered.
     """
     live = live or {}
     live_title = str(live.get("title") or "")
     live_playing = bool(live.get("player"))
     detected_playing = bool(video and video.get("playing"))
     playing = detected_playing or live_playing
+    # A game tab, including Poki and the ads that play inside it, is not a
+    # YouTube check. The ad may borrow a YouTube file. The page does not.
+    if on_game_page(live, video, windows, active):
+        return _clear_video(state)
     # Back from a video leaves the YouTube homepage up and the player stopped.
     # Keep a paused verdict only while that video's page is still open.
     if not playing and (
@@ -1289,12 +1373,32 @@ def _clear_video(state):
     state["challenge_id"] = ""
     state["challenge_until"] = 0
     state["announced"] = ""
+    state["unknown_since"] = 0
+    state["unknown_gave_up"] = False
     return state
 
 
 def _begin_unknown(state, live, moderate):
     """A browser is playing a title we cannot attach to a saved verdict yet."""
     title = _clip(str(live.get("title") or ""), 80)
+    # Already gave up on this playback. Stay off "checking" until a real
+    # YouTube id arrives or the player stops.
+    if state.get("unknown_gave_up"):
+        state["playing"] = True
+        state["player"] = str(live.get("player") or "")
+        current = state.get("video") or _empty_video()
+        current["id"] = ""
+        if title:
+            current["title"] = title
+        current["status"] = "idle"
+        current["reason"] = ""
+        state["video"] = current
+        state["needs_check"] = False
+        if (state.get("challenge") or "") == "play" and not (state.get("challenge_id") or ""):
+            _clear_challenge(state)
+        return state
+    if not float(state.get("unknown_since") or 0):
+        state["unknown_since"] = time.time()
     current = state.get("video") or _empty_video()
     status = "checking" if moderate else "idle"
     leaving = bool(current.get("id")) or _titles_disagree(current.get("title") or "", title)
@@ -1324,6 +1428,8 @@ def _begin_unknown(state, live, moderate):
 
 
 def _adopt_video(state, video, moderate):
+    state["unknown_gave_up"] = False
+    state["unknown_since"] = 0
     state["playing"] = bool(video.get("playing"))
     state["player"] = str(video.get("player") or "")
     current = state.get("video") or _empty_video()
@@ -1786,14 +1892,18 @@ def _page_still_shows(windows, detected, state):
     return any(_window_shows_video(window, title, video_id) for window in windows)
 
 
-def _window_is_youtube(window):
+def _is_browser_window(window):
     if not window:
         return False
     klass = str(window.get("class") or "").lower()
-    title = str(window.get("title") or "")
-    if "youtube" not in title.lower():
-        return False
     return klass in ("chromium", "google-chrome", "brave-browser", "firefox", "floorp") or "chrom" in klass
+
+
+def _window_is_youtube(window):
+    if not _is_browser_window(window):
+        return False
+    title = str(window.get("title") or "")
+    return "youtube" in title.lower()
 
 
 def unescape_dbus(text):

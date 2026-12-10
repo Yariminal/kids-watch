@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import Quickshell.Io
 import qs.Commons
 
@@ -87,6 +88,8 @@ Item {
   property int cropY: 0
   property int cropW: 0
   property int cropH: 0
+  // Crop edges are device pixels. The hero's layout math is logical pixels.
+  property real bufferScale: 1
 
   implicitWidth: 64
   implicitHeight: 64
@@ -471,6 +474,39 @@ Item {
     return sheets.pawn || null
   }
 
+  function assetUrl(rel) {
+    return Qt.resolvedUrl(rel).toString()
+  }
+
+  function bodyUrl(kind) {
+    return assetUrl("pals/" + kind + "/" + kind + "-slices.png")
+  }
+
+  function partUrl(id) {
+    var folder = String(id).split("-")[0]
+    return assetUrl("pals/" + folder + "/" + id + ".png")
+  }
+
+  function poseUrl(kind) {
+    return assetUrl("pals/" + kind + "/" + kind + "-pose.png")
+  }
+
+  function glowUrl(kind) {
+    return assetUrl("pals/" + kind + "/" + kind + "-emissive.png")
+  }
+
+  function loadStrips() {
+    var kinds = ["pawn", "football", "baseball", "basketball", "car", "unicorn", "tractor", "robot", "doll"]
+    var i
+    for (i = 0; i < kinds.length; i++) art.loadImage(bodyUrl(kinds[i]))
+    art.loadImage(partUrl("car-wheel"))
+    art.loadImage(partUrl("car-door"))
+    art.loadImage(partUrl("tractor-wheel"))
+    art.loadImage(poseUrl("unicorn"))
+    art.loadImage(poseUrl("doll"))
+    art.loadImage(glowUrl("robot"))
+  }
+
   function applyManifest(raw) {
     if (!raw || raw.length < 2) return
     var data = JSON.parse(raw)
@@ -623,7 +659,7 @@ Item {
     ctx.closePath()
   }
 
-  function blitSlice(ctx, img, sx, sw, sh, body, bodyZ, anchorX, anchorY, pivotX, pivotY, partAngle) {
+  function blitSlice(ctx, url, sx, sw, sh, body, bodyZ, anchorX, anchorY, pivotX, pivotY, partAngle) {
     var bN = body.N
     var bcx = (body.W - 1) * 0.5
     var bcy = (body.H - 1) * 0.5
@@ -637,11 +673,16 @@ Item {
     ctx.translate(anchorX - bcx + shift[0], anchorY - bcy + shift[1])
     ctx.rotate(partAngle)
     ctx.translate(-pivotX, -pivotY)
-    ctx.drawImage(img, sx, 0, sw, sh, 0, 0, sw, sh)
+    // Source rect is strip pixels. reset() keeps the display scale from
+    // stretching one slice across the next frames.
+    ctx.drawImage(url, sx, 0, sw, sh, 0, 0, sw, sh)
     ctx.restore()
   }
 
   function paintArt(ctx) {
+    // The context otherwise scales the source rectangle by the screen scale,
+    // so a 32px slice reads as several frames blended into one dark smear.
+    ctx.reset()
     var bw = art.canvasSize.width
     var bh = art.canvasSize.height
     ctx.clearRect(0, 0, bw, bh)
@@ -649,23 +690,26 @@ Item {
     var kind = drawnShape || "pawn"
     if (!stackMeta[kind]) kind = "pawn"
     var meta = stackMeta[kind]
+    var url = bodyUrl(kind)
     var img = sheetFor(kind)
-    if (!meta || !img || img.status !== Image.Ready) {
+    if (!meta || !art.isImageLoaded(url)) {
       cropW = 0
       return
     }
-    assertStrip(kind, img)
-    if (!asserted[kind]) {
-      cropW = 0
-      return
+    if (img && img.status === Image.Ready) {
+      assertStrip(kind, img)
+      if (!asserted[kind]) {
+        cropW = 0
+        return
+      }
     }
     var n = meta.N
     var sw = meta.W
     var sh = meta.H
-    var poseImg = poses[kind]
-    var usePose = pose > 0 && poseImg && poseImg.status === Image.Ready
+    var posed = poseUrl(kind)
+    var usePose = pose > 0 && art.isImageLoaded(posed)
     var frame = usePose ? Math.max(0, Math.min(3, pose)) : 0
-    var src = usePose ? poseImg : img
+    var src = usePose ? posed : url
     var bcx = (sw - 1) * 0.5
     var bcy = (sh - 1) * 0.5
     var z
@@ -674,12 +718,12 @@ Item {
       blitSlice(ctx, src, sx, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
     }
     if (kind === "robot" && seated && speaking) {
-      var glowImg = emissives.robot
-      if (glowImg && glowImg.status === Image.Ready) {
+      var glowSrc = glowUrl("robot")
+      if (art.isImageLoaded(glowSrc)) {
         ctx.save()
-        ctx.globalAlpha = Math.max(0.6, Math.min(1, glow))
+        ctx.globalAlpha = Math.max(0.6, Math.min(1, root.glow))
         for (z = 0; z < n; z++)
-          blitSlice(ctx, glowImg, z * sw, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
+          blitSlice(ctx, glowSrc, z * sw, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
         ctx.restore()
       }
     }
@@ -696,78 +740,62 @@ Item {
     for (i = 0; i < wheels.length; i++) {
       var wheel = wheels[i]
       var meta = stackMeta.parts[wheel.part]
-      var img = parts[wheel.part]
-      if (!meta || !img || img.status !== Image.Ready) continue
+      var url = partUrl(wheel.part)
+      if (!meta || !art.isImageLoaded(url)) continue
       var rolls = meta.rolls || 1
       var idx = Math.floor((spins / (Math.PI * 2)) * rolls) % rolls
       if (idx < 0) idx += rolls
       var z
       for (z = 0; z < meta.N; z++) {
         var sx = (idx * meta.N + z) * meta.W
-        blitSlice(ctx, img, sx, meta.W, meta.H, body, wheel.z + z, wheel.x, wheel.y, meta.pivotX, meta.pivotY, 0)
+        blitSlice(ctx, url, sx, meta.W, meta.H, body, wheel.z + z, wheel.x, wheel.y, meta.pivotX, meta.pivotY, 0)
       }
     }
     if (!rig.door) return
     var door = rig.door
     var dmeta = stackMeta.parts[door.part]
-    var dimg = parts[door.part]
-    if (!dmeta || !dimg || dimg.status !== Image.Ready) return
+    var durl = partUrl(door.part)
+    if (!dmeta || !art.isImageLoaded(durl)) return
     var dz
     for (dz = 0; dz < dmeta.N; dz++) {
-      blitSlice(ctx, dimg, dz * dmeta.W, dmeta.W, dmeta.H, body, door.z + dz, door.x, door.y, dmeta.pivotX, dmeta.pivotY, doorAngle)
+      blitSlice(ctx, durl, dz * dmeta.W, dmeta.W, dmeta.H, body, door.z + dz, door.x, door.y, dmeta.pivotX, dmeta.pivotY, doorAngle)
     }
   }
 
   function outlineArt(ctx, bw, bh) {
-    var frame = ctx.getImageData(0, 0, bw, bh)
-    var data = frame.data
-    var fw = frame.width
-    var fh = frame.height
-    var count = fw * fh
-    var alpha = []
-    var i
-    for (i = 0; i < count; i++) alpha[i] = data[i * 4 + 3] > 16 ? 1 : 0
-    var y
-    var x
-    var idx
-    var p
-    for (y = 1; y < fh - 1; y++) {
-      idx = y * fw + 1
-      for (x = 1; x < fw - 1; x++, idx++) {
-        if (alpha[idx]) continue
-        if (alpha[idx - 1] || alpha[idx + 1] || alpha[idx - fw] || alpha[idx + fw]) {
-          p = idx * 4
-          data[p] = 24
-          data[p + 1] = 28
-          data[p + 2] = 36
-          data[p + 3] = 255
-        }
-      }
-    }
-    ctx.putImageData(frame, 0, 0)
-    var minX = fw
-    var minY = fh
-    var maxX = -1
-    var maxY = -1
-    for (y = 0; y < fh; y++) {
-      for (x = 0; x < fw; x++) {
-        if (data[(y * fw + x) * 4 + 3] > 16) {
-          if (x < minX) minX = x
-          if (y < minY) minY = y
-          if (x > maxX) maxX = x
-          if (y > maxY) maxY = y
-        }
-      }
-    }
-    if (maxX < minX || maxY < minY) {
+    // The crop used to be read back with getImageData. On this screen that
+    // walks a 320 buffer for about half a minute, so the hero never appears.
+    // The stack's place in the canvas is known, so the crop is that box.
+    var meta = stackMeta[drawnShape] || stackMeta.pawn
+    if (!meta) {
       cropW = 0
       cropH = 0
       return
     }
-    cropX = minX
-    cropY = minY
-    cropW = maxX - minX + 1
-    cropH = maxY - minY + 1
+    var scale = Screen.devicePixelRatio
+    if (!(scale > 0)) scale = 1
+    bufferScale = scale
+    var theta = bodyTurn()
+    var c = Math.abs(Math.cos(theta))
+    var s = Math.abs(Math.sin(theta))
+    // One pixel past the slice so the rotated corners are not clipped.
+    var hx = meta.W * 0.5 + 1
+    var hy = meta.H * 0.5 + 1
+    var ex = hx * c + hy * s
+    var ey = (hx * s + hy * c) * stackSquash
+    if (Math.abs(doorAngle) > 0.05) ex += 6
+    var bcx = (meta.W - 1) * 0.5
+    var bcy = (meta.H - 1) * 0.5
+    var rad = Math.hypot(bcx + 1, bcy + 1) + 2
+    var baseY = 8 + (meta.N - 1) * stackSpacing + rad * stackSquash
+    var top = baseY - (meta.N - 1) * stackSpacing - ey
+    var left = bw / 2 - ex
+    var logicalW = ex * 2
+    var logicalH = (baseY + ey) - top
+    cropX = Math.max(0, Math.round(left * scale))
+    cropY = Math.max(0, Math.round(Math.max(0, top) * scale))
+    cropW = Math.max(1, Math.round(logicalW * scale))
+    cropH = Math.max(1, Math.round(logicalH * scale))
   }
 
   function paintView(ctx, w, h) {
@@ -799,6 +827,9 @@ Item {
     }
 
     if (cropW < 1 || cropH < 1) return
+    var scale = bufferScale > 0 ? bufferScale : 1
+    var lw = cropW / scale
+    var lh = cropH / scale
     var yScreen = settleY
     if (!shakeLive) {
       yScreen += bob * unit
@@ -807,15 +838,18 @@ Item {
     }
     var xScreen = shakeLive ? (8 * Math.sin(shakeP * Math.PI * 6) * (1 - shakeP)) * unit : 0
     var hopSquash = (hopLive && (hopP < 0.12 || hopP > 0.88)) ? 0.9 : 1
-    var fit = Math.min((78 * unit) / cropW, (76 * unit) / cropH)
-    var dw = Math.max(1, Math.round(cropW * fit))
-    var dh = Math.max(1, Math.round(cropH * fit * hopSquash))
+    var fit = Math.min((78 * unit) / lw, (76 * unit) / lh)
+    var dw = Math.max(1, Math.round(lw * fit))
+    var dh = Math.max(1, Math.round(lh * fit * hopSquash))
     var groundX = ox + 50 * unit + xScreen
     var groundY = oy + 88 * unit + yScreen
-    var pivotInCrop = (art.width / 2) - cropX
-    var dx = Math.round(groundX - pivotInCrop * (dw / cropW))
+    var pivotInCrop = (art.width / 2) - (cropX / scale)
+    var dx = Math.round(groundX - pivotInCrop * (dw / lw))
     var dy = Math.round(groundY - dh)
-    ctx.drawImage(art, cropX, cropY, cropW, cropH, dx, dy, dw, dh)
+    // Source rect is device pixels. fillRect is scaled by the screen scale,
+    // but this drawImage destination is not, so the size is passed in device
+    // pixels or the stack paints at a fraction of the hero box.
+    ctx.drawImage(art, cropX, cropY, cropW, cropH, dx, dy, Math.round(dw * scale), Math.round(dh * scale))
   }
 
   Timer {
@@ -1101,8 +1135,9 @@ Item {
     height: 320
     canvasSize: Qt.size(320, 320)
     opacity: 0
-    enabled: false
     antialiasing: false
+    Component.onCompleted: root.loadStrips()
+    onImageLoaded: requestPaint()
     onPaint: root.paintArt(getContext("2d"))
     onPainted: view.requestPaint()
   }
@@ -1110,7 +1145,7 @@ Item {
   Canvas {
     id: view
     anchors.fill: parent
-    antialiasing: true
+    antialiasing: false
     onPaint: root.paintView(getContext("2d"), width, height)
     Component.onCompleted: {
       requestPaint()

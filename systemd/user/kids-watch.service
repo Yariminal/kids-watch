@@ -3,6 +3,9 @@ Description=Kids Watch screen time and video check
 
 [Service]
 Type=simple
+# Idle status fails closed without this, and the clock never counts.
+# Hyprland's signature is read from the runtime dir when this starts.
+Environment=OMARCHY_PATH=/usr/share/omarchy
 ExecStart=/usr/bin/python3 %h/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py run
 Restart=on-failure
 RestartSec=3

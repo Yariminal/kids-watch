@@ -27,6 +27,44 @@ TICK_SEC = 1
 VIDEO_EVERY = 5
 
 
+def discover_session(runtime_dir, omarchy_roots=None):
+    """Find the desktop session a user service does not inherit.
+
+    The clock reads idle through omarchy-shell, which leaves without
+    OMARCHY_PATH. Window titles come from hyprctl, which leaves without
+    the Hyprland signature. Either miss freezes a check or the clock.
+    """
+    found = {}
+    roots = ["/usr/share/omarchy"] if omarchy_roots is None else list(omarchy_roots)
+    for root in roots:
+        if root and os.path.isfile(os.path.join(root, "shell", "shell.qml")):
+            found["OMARCHY_PATH"] = root
+            break
+    runtime = Path(runtime_dir)
+    if not runtime.is_dir():
+        return found
+    sockets = [path for path in runtime.glob("wayland-*") if path.is_socket()]
+    sockets.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    if sockets:
+        found["WAYLAND_DISPLAY"] = sockets[0].name
+    hypr = runtime / "hypr"
+    if hypr.is_dir():
+        instances = [path for path in hypr.iterdir() if path.is_dir()]
+        instances.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        if instances:
+            found["HYPRLAND_INSTANCE_SIGNATURE"] = instances[0].name
+    return found
+
+
+def ensure_desktop_session():
+    """Copy a missing session variable into this process. Never replaces one."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    for key, value in discover_session(runtime).items():
+        if value and not os.environ.get(key):
+            os.environ[key] = value
+    return bool(os.environ.get("OMARCHY_PATH")) and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+
+
 class Store:
     def __init__(self, home=None):
         self.home = Path(home or os.environ.get("HOME") or "/tmp")
@@ -512,6 +550,9 @@ def run_daemon(store):
         time.sleep(TICK_SEC)
         if stop["flag"]:
             break
+        # The service starts without the desktop session. Idle and window
+        # titles both depend on it, and the clock does not count without idle.
+        ensure_desktop_session()
         now_mono = time.monotonic()
         carried += now_mono - last_tick
         last_tick = now_mono
@@ -529,6 +570,7 @@ def run_daemon(store):
         live = watchlib.playing_browser(players_now)
         browser_playing = live is not None
         windows = client_windows()
+        active = active_window()
         youtube_open = watchlib.any_youtube_window(windows)
         # A paused player can outlive the tab. With no YouTube window and
         # nothing playing, drop that player so the old verdict cannot stick.
@@ -549,7 +591,7 @@ def run_daemon(store):
                 pending_since = 0
         now = datetime.now()
 
-        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now, live=live, youtube_open=youtube_open, windows=windows):
+        def mutate(config, state, elapsed=elapsed, signals=signals, video=cached_video, now=now, live=live, youtube_open=youtube_open, windows=windows, active=active):
             state["model_ready"] = bool(model_binary() and store.model_path.is_file())
             moderate = (
                 bool(config.get("moderator"))
@@ -557,13 +599,15 @@ def run_daemon(store):
                 and watchlib.judge_age(config, state) is not None
             )
             state = watchlib.note_playback(
-                state, video, moderate, youtube_open=youtube_open, live=live, windows=windows
+                state, video, moderate, youtube_open=youtube_open, live=live, windows=windows, active=active
             )
             state["live_player"] = live["player"] if live else ""
             state["live_playing"] = bool(live)
             state["live_title"] = live["title"] if live else ""
             page_url = str(live.get("url") or "") if live else ""
-            if watchlib.page_url_is_other(page_url):
+            # A game page is not YouTube, even when the compositor could not
+            # list windows (that used to count as YouTube) or an ad has a video id.
+            if watchlib.page_url_is_other(page_url) or watchlib.on_game_page(live, state.get("video"), windows, active):
                 state["live_youtube"] = False
             elif live and watchlib.parse_video_id(page_url):
                 state["live_youtube"] = True
@@ -613,6 +657,15 @@ def run_daemon(store):
             title = video.get("title") or ""
             view = store.read_view()
             age = view.get("judge_age")
+            if not video_id:
+                # check_video needs an id. Leaving needs_check set keeps the
+                # page on "checking" with nothing running.
+                def end_idless(config, state):
+                    watchlib.finish_idless_check(state)
+                    return config, state, [], still_counting(config, state)
+
+                store.update(end_idless)
+                continue
             if video_id and age is not None and view.get("moderator") and view.get("armed"):
                 quick = watchlib.keyword_verdict(title, age)
                 if quick:

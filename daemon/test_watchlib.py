@@ -1,6 +1,8 @@
 import json
 import os
+import socket
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +56,36 @@ class Rules(unittest.TestCase):
         )
         self.assertEqual(state["daily_used"], 2)
         self.assertFalse(counting)
+
+    def test_the_clock_counts_during_a_video_check(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["earned_sec"] = 90
+        state["bonus_sec"] = 15 * 60
+        state["playing"] = True
+        state["live_playing"] = True
+        state["live_youtube"] = True
+        state["video"] = {
+            "id": "abcdefghijk",
+            "title": "Volcano lesson",
+            "status": "checking",
+            "reason": "",
+            "min_age": None,
+            "by": "",
+            "transcript": False,
+        }
+        state["challenge"] = "play"
+        state["challenge_id"] = "abcdefghijk"
+        state["challenge_until"] = time.time() + 180
+        state, _effects, counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 2
+        )
+        self.assertTrue(counting)
+        self.assertEqual(state["daily_used"], 2)
+        self.assertEqual(state["turn_used"], 2)
+        self.assertEqual(state["earned_sec"], 90)
+        self.assertEqual(state["bonus_sec"], 15 * 60)
+        self.assertEqual(state["video"]["status"], "checking")
 
     def test_unknown_session_does_not_count_or_lock(self):
         config = armed_config()
@@ -1409,6 +1441,104 @@ class QuestionBox(unittest.TestCase):
         self.assertEqual(state["video"]["status"], "idle")
         self.assertEqual(state["challenge"], "")
 
+    def test_a_poki_page_and_its_ad_are_not_a_video_check(self):
+        poki = {
+            "class": "chromium",
+            "title": "Subway Surfers - Play Online for Free! | Poki - Chromium",
+        }
+        live = {
+            "player": "org.mpris.MediaPlayer2.chromium.instance28011",
+            "title": "Subway Surfers - Play Online for Free! | Poki",
+            "url": "",
+        }
+        state = watchlib.note_playback(
+            watchlib.default_state(at(9)), None, True, youtube_open=True, live=live,
+            windows=[poki, {"class": "chromium", "title": "YouTube - Chromium"}],
+            active=poki,
+        )
+        self.assertEqual(state["video"]["status"], "idle")
+        self.assertEqual(state["video"]["id"], "")
+        self.assertFalse(state["needs_check"])
+        self.assertEqual(state["challenge"], "")
+
+        # The ad's player title is not the game, and its file is a YouTube id.
+        # The tab in front is still Poki, so the check does not start.
+        ad = {
+            "id": "abcdefghijk",
+            "title": "Buy this toy",
+            "player": live["player"],
+            "playing": True,
+            "url": "https://www.youtube.com/watch?v=abcdefghijk",
+        }
+        state = watchlib.note_playback(
+            watchlib.default_state(at(9)), ad, True, youtube_open=True,
+            live={"player": live["player"], "title": "Buy this toy", "url": ad["url"]},
+            windows=[poki],
+            active=poki,
+        )
+        self.assertEqual(state["video"]["status"], "idle")
+        self.assertEqual(state["video"]["id"], "")
+        self.assertFalse(state["needs_check"])
+
+        # The same file on an actual YouTube tab is still checked.
+        youtube = {"class": "chromium", "title": "Buy this toy - YouTube - Chromium"}
+        checked = watchlib.note_playback(
+            watchlib.default_state(at(9)), ad, True, youtube_open=True,
+            live={"player": live["player"], "title": "Buy this toy", "url": ad["url"]},
+            windows=[youtube],
+            active=youtube,
+        )
+        self.assertEqual(checked["video"]["id"], "abcdefghijk")
+        self.assertEqual(checked["video"]["status"], "checking")
+        self.assertTrue(checked["needs_check"])
+
+    def test_a_check_with_no_youtube_id_ends(self):
+        config = armed_config()
+        live = {"player": "org.mpris.MediaPlayer2.chromium", "title": "Some advert"}
+        state = watchlib.note_playback(
+            watchlib.default_state(at(9)), None, True, youtube_open=True, live=live
+        )
+        self.assertEqual(state["video"]["status"], "checking")
+        self.assertEqual(state["video"]["id"], "")
+        self.assertFalse(state["needs_check"])
+        state["unknown_since"] = time.time() - watchlib.UNKNOWN_CHECK_SEC - 1
+        state["live_playing"] = True
+        state["live_player"] = live["player"]
+        state["live_title"] = live["title"]
+        state["live_youtube"] = True
+        state["earned_sec"] = 40
+        state["challenge"] = "play"
+        state["challenge_id"] = ""
+        state["challenge_until"] = time.time() + 180
+        state, effects, counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9), 1
+        )
+        self.assertEqual(state["video"]["status"], "idle")
+        self.assertEqual(state["video"]["id"], "")
+        self.assertFalse(state["needs_check"])
+        self.assertEqual(state["challenge"], "")
+        self.assertTrue(state["unknown_gave_up"])
+        self.assertTrue(counting)
+        self.assertEqual(state["earned_sec"], 40)
+        self.assertFalse(any(effect.get("type") == "pause" for effect in effects))
+        again = watchlib.note_playback(state, None, True, youtube_open=True, live=live)
+        self.assertEqual(again["video"]["status"], "idle")
+        self.assertFalse(again["needs_check"])
+        found = {
+            "id": "abcdefghijk",
+            "title": "Volcano lesson",
+            "player": live["player"],
+            "playing": True,
+        }
+        adopted = watchlib.note_playback(
+            again, found, True, youtube_open=True,
+            live={"player": live["player"], "title": "Volcano lesson"},
+        )
+        self.assertEqual(adopted["video"]["id"], "abcdefghijk")
+        self.assertEqual(adopted["video"]["status"], "checking")
+        self.assertTrue(adopted["needs_check"])
+        self.assertFalse(adopted["unknown_gave_up"])
+
     def test_a_youtube_page_still_asks_while_it_is_checked(self):
         config = armed_config()
         state = watchlib.default_state(at(9))
@@ -1620,6 +1750,30 @@ class QuestionBox(unittest.TestCase):
         self.assertEqual(state["challenge"], "play")
         self.assertEqual(state["challenge_id"], "zzzzzzzzzzz")
         self.assertTrue(any(effect.get("type") == "pause" for effect in effects))
+
+
+class SessionDiscovery(unittest.TestCase):
+    def test_a_service_can_find_the_desktop_it_did_not_inherit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hypr" / "sig_one").mkdir(parents=True)
+            later = root / "hypr" / "sig_new"
+            later.mkdir()
+            os.utime(later, (time.time() + 5, time.time() + 5))
+            omarchy = root / "omarchy"
+            (omarchy / "shell").mkdir(parents=True)
+            (omarchy / "shell" / "shell.qml").write_text("// test\n")
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(root / "wayland-9"))
+            try:
+                found = kids_watch.discover_session(root, omarchy_roots=[str(omarchy)])
+            finally:
+                sock.close()
+        self.assertEqual(found["OMARCHY_PATH"], str(omarchy))
+        self.assertEqual(found["WAYLAND_DISPLAY"], "wayland-9")
+        self.assertEqual(found["HYPRLAND_INSTANCE_SIGNATURE"], "sig_new")
+        empty = kids_watch.discover_session(root / "missing", omarchy_roots=[])
+        self.assertEqual(empty, {})
 
 
 class NoticeKind(unittest.TestCase):

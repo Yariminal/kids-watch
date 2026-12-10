@@ -46,6 +46,9 @@ PAL_ITEMS = (
     "doll",
 )
 
+# Lesson controls a pal may point at once, the first time a kid meets them.
+PAL_SEEN = ("pad", "check", "read", "games", "done")
+
 # High-precision nets. The local model judges context. A match blocks when
 # the child is younger than the age on the rule. 18 blocks every kid we allow.
 RULES = (
@@ -338,6 +341,25 @@ def set_kid_pal(config, pin, kid_id, part, step=1):
     return config
 
 
+def mark_pal_seen(state, kid_id, control):
+    """Remember that this kid has met one lesson control. Nothing else changes."""
+    control = str(control or "")
+    if control not in PAL_SEEN:
+        raise CommandError("Unknown control")
+    kid_id = str(kid_id or "")
+    if not kid_id:
+        raise CommandError("Add a kid first")
+    book = state.get("pal_intro")
+    if not isinstance(book, dict):
+        book = {}
+    have = [item for item in (book.get(kid_id) or []) if item in PAL_SEEN]
+    if control not in have:
+        have.append(control)
+    book[kid_id] = have
+    state["pal_intro"] = book
+    return state
+
+
 def pal_motion_on(config):
     if not isinstance(config, dict) or "pal_motion" not in config:
         return True
@@ -612,6 +634,10 @@ def decorate(config, state, now_epoch, counting):
     view["over_day"] = bool(state.get("over_day"))
     view["bonus_sec"] = int(state.get("bonus_sec") or 0)
     view["earned_sec"] = int(state.get("earned_sec") or 0)
+    book = state.get("pal_intro") if isinstance(state.get("pal_intro"), dict) else {}
+    seen = book.get(kid["id"]) if kid else []
+    view["pal_seen"] = [item for item in (seen or []) if item in PAL_SEEN]
+    view["video_fullscreen"] = bool(state.get("video_fullscreen"))
     view["game"] = public_game(state.get("game"))
     view["game_kinds"] = game_kinds_public()
     return view
@@ -1904,6 +1930,21 @@ def _window_is_youtube(window):
         return False
     title = str(window.get("title") or "")
     return "youtube" in title.lower()
+
+
+def youtube_covers_corner(windows):
+    """True when a YouTube window is full screen, so the notice corner is the picture."""
+    if not windows:
+        return False
+    for window in windows:
+        if isinstance(window, dict) and window.get("fullscreen") and _window_is_youtube(window):
+            return True
+    return False
+
+
+def note_corner(state, windows):
+    state["video_fullscreen"] = youtube_covers_corner(windows)
+    return state
 
 
 def unescape_dbus(text):

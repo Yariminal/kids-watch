@@ -378,7 +378,16 @@ def client_windows():
     for item in data:
         if not isinstance(item, dict):
             continue
-        windows.append({"class": item.get("class") or "", "title": item.get("title") or ""})
+        flag = item.get("fullscreen")
+        try:
+            fullscreen = int(flag or 0) > 0
+        except (TypeError, ValueError):
+            fullscreen = bool(flag)
+        windows.append({
+            "class": item.get("class") or "",
+            "title": item.get("title") or "",
+            "fullscreen": fullscreen,
+        })
     return windows
 
 
@@ -601,6 +610,7 @@ def run_daemon(store):
             state = watchlib.note_playback(
                 state, video, moderate, youtube_open=youtube_open, live=live, windows=windows, active=active
             )
+            watchlib.note_corner(state, windows)
             state["live_player"] = live["player"] if live else ""
             state["live_playing"] = bool(live)
             state["live_title"] = live["title"] if live else ""
@@ -972,6 +982,10 @@ def dispatch(store, args):
             watchlib.accept_level_up(config, state, player.get("id"))
         elif cmd == "level-not-yet":
             watchlib.decline_level_up(state, player.get("id") or "")
+        elif cmd == "pal-seen":
+            if not player.get("id"):
+                raise watchlib.CommandError("Add a kid first")
+            watchlib.mark_pal_seen(state, player.get("id"), args[1] if len(args) > 1 else "")
         elif cmd == "question-easy":
             if not player.get("id"):
                 raise watchlib.CommandError("Add a kid first")

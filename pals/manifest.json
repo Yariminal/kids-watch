@@ -1,0 +1,146 @@
+{
+  "pawn": {
+    "W": 28,
+    "H": 28,
+    "N": 38
+  },
+  "football": {
+    "W": 26,
+    "H": 32,
+    "N": 38
+  },
+  "baseball": {
+    "W": 38,
+    "H": 38,
+    "N": 38
+  },
+  "basketball": {
+    "W": 38,
+    "H": 38,
+    "N": 38
+  },
+  "car": {
+    "W": 32,
+    "H": 46,
+    "N": 38
+  },
+  "unicorn": {
+    "W": 20,
+    "H": 46,
+    "N": 38
+  },
+  "tractor": {
+    "W": 32,
+    "H": 45,
+    "N": 38
+  },
+  "robot": {
+    "W": 32,
+    "H": 20,
+    "N": 38
+  },
+  "doll": {
+    "W": 28,
+    "H": 28,
+    "N": 38
+  },
+  "parts": {
+    "car-wheel": {
+      "W": 5,
+      "H": 15,
+      "N": 15,
+      "rolls": 8,
+      "pivotX": 2,
+      "pivotY": 7
+    },
+    "car-door": {
+      "W": 4,
+      "H": 16,
+      "N": 18,
+      "rolls": 1,
+      "pivotX": 0,
+      "pivotY": 15
+    },
+    "tractor-wheel": {
+      "W": 6,
+      "H": 25,
+      "N": 25,
+      "rolls": 8,
+      "pivotX": 2.5,
+      "pivotY": 12
+    }
+  },
+  "poses": {
+    "unicorn": {
+      "W": 20,
+      "H": 46,
+      "N": 38,
+      "frames": 4
+    },
+    "doll": {
+      "W": 28,
+      "H": 28,
+      "N": 38,
+      "frames": 4
+    }
+  },
+  "emissive": {
+    "robot": {
+      "W": 32,
+      "H": 20,
+      "N": 38
+    }
+  },
+  "rig": {
+    "car": {
+      "wheels": [
+        {
+          "part": "car-wheel",
+          "x": 4.5,
+          "y": 12,
+          "z": 2
+        },
+        {
+          "part": "car-wheel",
+          "x": 27.5,
+          "y": 12,
+          "z": 2
+        },
+        {
+          "part": "car-wheel",
+          "x": 5,
+          "y": 35,
+          "z": 1
+        },
+        {
+          "part": "car-wheel",
+          "x": 26.5,
+          "y": 35,
+          "z": 1
+        }
+      ],
+      "door": {
+        "part": "car-door",
+        "x": 27,
+        "y": 30,
+        "z": 8
+      }
+    },
+    "tractor": {
+      "wheels": [
+        {
+          "part": "tractor-wheel",
+          "x": 4.5,
+          "y": 10,
+          "z": 0
+        },
+        {
+          "part": "tractor-wheel",
+          "x": 27,
+          "y": 10,
+          "z": 0
+        }
+      ]
+    }
+  }
+}

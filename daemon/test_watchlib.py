@@ -1793,5 +1793,94 @@ class NoticeKind(unittest.TestCase):
         self.assertEqual(watchlib.notice_kind("Kids Watch", "Something else"), "")
 
 
+def _png_size(path):
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError(f"{path} is not a png")
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+class PalCompanion(unittest.TestCase):
+    def test_seen_controls_stay_off_the_clock_and_the_question_level(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["active_kid"] = "sam"
+        state["question_level"] = {"sam": 1, "jo": -1}
+        state["earned_sec"] = 90
+        state["bonus_sec"] = 15 * 60
+        watchlib.mark_pal_seen(state, "sam", "pad")
+        watchlib.mark_pal_seen(state, "sam", "pad")
+        watchlib.mark_pal_seen(state, "jo", "games")
+        self.assertEqual(state["pal_intro"]["sam"], ["pad"])
+        self.assertEqual(state["pal_intro"]["jo"], ["games"])
+        self.assertEqual(state["earned_sec"], 90)
+        self.assertEqual(state["bonus_sec"], 15 * 60)
+        self.assertEqual(state["question_level"]["sam"], 1)
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.mark_pal_seen(state, "sam", "clock")
+        view = watchlib.decorate(config, state, 100, False)
+        self.assertEqual(view["pal_seen"], ["pad"])
+        self.assertEqual(view["earned_sec"], 90)
+        self.assertEqual(view["active_question_level"], 1)
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9, day=23), 1
+        )
+        self.assertEqual(state["earned_sec"], 0)
+        self.assertEqual(state["pal_intro"]["sam"], ["pad"])
+        self.assertEqual(state["question_level"]["sam"], 1)
+
+    def test_a_fullscreen_youtube_covers_the_notice_corner(self):
+        youtube = {"class": "chromium", "title": "Baby Shark - YouTube", "fullscreen": True}
+        windowed = {"class": "chromium", "title": "Baby Shark - YouTube", "fullscreen": False}
+        game = {"class": "chromium", "title": "Poki | Poki", "fullscreen": True}
+        self.assertTrue(watchlib.youtube_covers_corner([youtube]))
+        self.assertFalse(watchlib.youtube_covers_corner([windowed]))
+        self.assertFalse(watchlib.youtube_covers_corner([game]))
+        self.assertFalse(watchlib.youtube_covers_corner(None))
+        state = watchlib.default_state(at(9))
+        watchlib.note_corner(state, [youtube])
+        self.assertTrue(state["video_fullscreen"])
+        self.assertTrue(watchlib.on_game_page(
+            {"title": "Puzzle | Poki", "url": "https://poki.com/en/g/puzzle"},
+            {"title": "ad"},
+            [game, youtube],
+        ))
+
+    def test_slice_strips_match_the_manifest(self):
+        root = Path(__file__).resolve().parents[1] / "pals"
+        manifest = json.loads((root / "manifest.json").read_text())
+        for shape, meta in (
+            ("pawn", manifest["pawn"]),
+            ("football", manifest["football"]),
+            ("baseball", manifest["baseball"]),
+            ("basketball", manifest["basketball"]),
+            ("car", manifest["car"]),
+            ("unicorn", manifest["unicorn"]),
+            ("tractor", manifest["tractor"]),
+            ("robot", manifest["robot"]),
+            ("doll", manifest["doll"]),
+        ):
+            self.assertEqual(meta["N"], 38)
+            width, height = _png_size(root / shape / f"{shape}-slices.png")
+            self.assertEqual(height, meta["H"])
+            self.assertEqual(width % meta["N"], 0)
+            self.assertEqual(width // meta["N"], meta["W"])
+        for name, meta in manifest["parts"].items():
+            folder, leaf = name.split("-", 1)
+            width, height = _png_size(root / folder / f"{name}.png")
+            rolls = meta["rolls"]
+            self.assertEqual(height, meta["H"])
+            self.assertEqual(width, meta["W"] * meta["N"] * rolls)
+        for shape, meta in manifest["poses"].items():
+            width, height = _png_size(root / shape / f"{shape}-pose.png")
+            body = manifest[shape]
+            self.assertEqual(height, body["H"])
+            self.assertEqual(width, body["W"] * body["N"] * meta["frames"])
+        glow_w, glow_h = _png_size(root / "robot" / "robot-emissive.png")
+        robot = manifest["robot"]
+        self.assertEqual(glow_h, robot["H"])
+        self.assertEqual(glow_w, robot["W"] * robot["N"])
+
+
 if __name__ == "__main__":
     unittest.main()

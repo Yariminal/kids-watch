@@ -35,6 +35,10 @@ Item {
   property var reportQueue: []
   property int hopToken: 0
   property int shakeToken: 0
+  property int answerToken: 0
+  property string palMoment: "teach"
+  property string palGaze: "child"
+  property bool palSpeaking: false
 
   readonly property string phase: String((state && state.challenge) || "")
   readonly property string challengeId: String((state && state.challenge_id) || "")
@@ -77,12 +81,46 @@ Item {
     && dismissedKey !== roundKey
   readonly property string reason: plain((state && state.video && state.video.reason) || "")
 
-  // Each check, approval, and refusal plays once. The pal stays on this box,
-  // not on the video underneath.
-  onPhaseChanged: Qt.callLater(function() {
-    if (root.phase === "nok") root.shakeToken = root.shakeToken + 1
-    else if (root.phase === "play" || root.phase === "ok") root.hopToken = root.hopToken + 1
-  })
+  // The pal sits on this box, never on the video. A verdict holds it still:
+  // an allowed video does not hop, and a refused one does not shake.
+  onPhaseChanged: root.seatPal()
+  onAskingChanged: root.seatPal()
+  onFeedbackChanged: {
+    if (root.phase === "play" && root.feedback === "yes") {
+      root.hopToken = root.hopToken + 1
+      root.answerToken = root.answerToken + 1
+    } else if (root.phase === "play" && root.feedback === "again") {
+      root.shakeToken = root.shakeToken + 1
+    }
+    root.seatPal()
+  }
+
+  function seatPal() {
+    if (phase === "ok" || phase === "nok") {
+      palMoment = "verdict"
+      palGaze = "still"
+      palSpeaking = false
+      goTimer.stop()
+      return
+    }
+    if (phase !== "play") return
+    palMoment = "teach"
+    if (asking) {
+      palGaze = "child"
+      palSpeaking = true
+      goTimer.stop()
+      return
+    }
+    if (feedback === "yes" || feedback === "again" || feedback === "easier") {
+      palGaze = "child"
+      palSpeaking = false
+      goTimer.stop()
+      return
+    }
+    palGaze = "child"
+    palSpeaking = true
+    goTimer.restart()
+  }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -239,6 +277,16 @@ Item {
   }
 
   Timer {
+    id: goTimer
+    interval: 700
+    onTriggered: {
+      if (root.phase !== "play" || root.asking || root.feedback !== "") return
+      root.palGaze = "pad"
+      root.palSpeaking = false
+    }
+  }
+
+  Timer {
     id: okTimer
     interval: 2200
     onTriggered: root.dismiss()
@@ -348,8 +396,12 @@ Item {
             height: width
             shape: root.palShape
             motion: !(root.state && root.state.pal_motion === false) && (root.phase === "play" || root.phase === "ok" || root.phase === "nok")
+            moment: root.palMoment
+            gaze: root.palGaze
+            speaking: root.palSpeaking && root.phase === "play"
             hopToken: root.hopToken
             shakeToken: root.shakeToken
+            answerToken: root.answerToken
           }
         }
 

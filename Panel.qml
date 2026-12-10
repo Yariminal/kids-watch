@@ -40,6 +40,11 @@ Panel {
   property int waveToken: 0
   property int shakeToken: 0
   property int settleToken: 0
+  property int answerToken: 0
+  property int playToken: 0
+  property int leanToken: 0
+  property var introDone: []
+  property bool introBusy: false
 
   readonly property bool parentOpen: unlockedPin !== "" && nowMs < unlockedUntil
   readonly property bool daemonLive: Number(state.updated_at || 0) > 0 && (nowMs / 1000 - Number(state.updated_at)) < 8
@@ -394,10 +399,91 @@ Panel {
     }
     var st = String((state.game && state.game.status) || "")
     if (page === "games") {
-      if (st === "won" && seenGameStatus !== "won") hopToken = hopToken + 1
-      if (st === "try_again" && seenGameStatus !== "try_again") shakeToken = shakeToken + 1
+      var missed = heardNothing()
+      if (st === "won" && seenGameStatus !== "won") {
+        hopToken = hopToken + 1
+        answerToken = answerToken + 1
+      }
+      if (st === "try_again" && seenGameStatus !== "try_again") {
+        if (missed) leanToken = leanToken + 1
+        else shakeToken = shakeToken + 1
+      }
     }
     seenGameStatus = st
+    refreshIntro()
+  }
+
+  function heardNothing() {
+    return String((game && game.message) || "").indexOf("did not catch") >= 0
+  }
+
+  readonly property bool readingNow: {
+    var kind = String((game && game.kind) || "")
+    var st = String((game && game.status) || "")
+    var prompt = String((game && game.prompt) || "")
+    return kind === "reading" && prompt.length > 0
+        && (st === "playing" || st === "listening" || st === "try_again" || st === "won")
+  }
+  readonly property string gameMoment: {
+    if (page !== "games") return "free"
+    if (state.level_offer && !gamePlaying) return "teach"
+    if (readingNow) return "read"
+    if (gamePlaying) return "play"
+    return "free"
+  }
+  readonly property string gameGaze: {
+    var st = String((game && game.status) || "")
+    if (page === "games" && state.level_offer && !gamePlaying) return "child"
+    if (gameMoment !== "read") return "free"
+    if (st === "listening") return "story"
+    if (st === "try_again" && String((game && game.message) || "").indexOf("did not catch") < 0) return "story"
+    return "child"
+  }
+  readonly property bool gameSpeaking: {
+    if (page === "games" && state.level_offer && !gamePlaying) return true
+    if (gameMoment !== "read") return false
+    if (String((game && game.status) || "") !== "playing") return false
+    return String((game && game.hint) || "").length > 0
+  }
+
+  function controlSeen(control) {
+    var remote = state.pal_seen || []
+    var i
+    for (i = 0; i < remote.length; i++) if (remote[i] === control) return true
+    var key = String(state.active_kid || "") + ":" + control
+    for (i = 0; i < introDone.length; i++) if (introDone[i] === key) return true
+    return false
+  }
+
+  function markIntro(control) {
+    var kid = String(state.active_kid || "")
+    if (!palMotion || !kid || introBusy || controlSeen(control)) return false
+    var next = introDone.slice()
+    next.push(kid + ":" + control)
+    introDone = next
+    introBusy = true
+    leanToken = leanToken + 1
+    enqueue(["pal-seen", control], ({}), "pal")
+    introTimer.restart()
+    return true
+  }
+
+  // The first time a kid meets one of the five lesson controls, the pal
+  // leans toward it once. Pad, Check, Read aloud, Learning games, Done.
+  function refreshIntro() {
+    if (!palMotion || introBusy || state.level_offer) return
+    if (page === "" && kidWatch) {
+      if (markIntro("games")) return
+      if (state.kid_count > 1 && markIntro("done")) return
+      return
+    }
+    if (page === "games" && gamePlaying && game.kind === "math") {
+      if (markIntro("pad")) return
+      if (markIntro("check")) return
+      return
+    }
+    if (page === "games" && gamePlaying && game.kind === "reading")
+      markIntro("read")
   }
 
   function noteTimeUp() {
@@ -473,7 +559,11 @@ Panel {
     noteKidAndGame()
     noteTimeUp()
   }
-  onPageChanged: noteLowTime()
+  onPageChanged: {
+    noteLowTime()
+    refreshIntro()
+  }
+  onGameAnswerChanged: refreshIntro()
   onBudgetFractionChanged: noteLowTime()
   onOpenedChanged: if (opened) {
     settleToken = settleToken + 1
@@ -491,6 +581,24 @@ Panel {
     id: noticeTimer
     interval: 2800
     onTriggered: root.notice = ""
+  }
+
+  Timer {
+    id: introTimer
+    interval: 1100
+    onTriggered: {
+      root.introBusy = false
+      root.refreshIntro()
+    }
+  }
+
+  Timer {
+    interval: 60000
+    repeat: true
+    running: root.opened && root.palMotion && root.kidWatch && !root.introBusy
+        && root.state.level_offer !== true
+        && !(root.state.playing || root.state.live_playing)
+    onTriggered: root.playToken = root.playToken + 1
   }
 
   Timer {
@@ -603,10 +711,18 @@ Panel {
                 height: width
                 shape: root.activeShape
                 motion: root.palMotion && root.kidWatch
+                liveSeat: root.kidWatch
+                pokeable: root.palMotion && root.kidWatch
+                beats: true
+                moment: (root.page === "" && root.state.level_offer) ? "teach" : "free"
+                gaze: (root.page === "" && root.state.level_offer) ? "child" : "free"
+                speaking: root.page === "" && root.state.level_offer === true
                 hopToken: root.hopToken
                 waveToken: root.waveToken
                 shakeToken: root.shakeToken
                 settleToken: root.settleToken
+                playToken: root.playToken
+                leanToken: root.leanToken
               }
 
               Column {
@@ -804,10 +920,16 @@ Panel {
               height: width
               shape: root.activeShape
               motion: root.palMotion && root.page === "games"
+              liveSeat: root.page === "games"
+              moment: root.gameMoment
+              gaze: root.gameGaze
+              speaking: root.gameSpeaking
               hopToken: root.hopToken
               waveToken: root.waveToken
               shakeToken: root.shakeToken
               settleToken: root.settleToken
+              answerToken: root.answerToken
+              leanToken: root.leanToken
             }
 
             Text {

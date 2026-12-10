@@ -24,6 +24,8 @@ Item {
 
   readonly property string shape: String((state && state.active_kid_shape) || "pawn")
   readonly property bool palMotion: !(state && state.pal_motion === false)
+  // A full-screen video fills this corner. The line stays; the pal stays out.
+  readonly property bool overVideo: !!(state && state.video_fullscreen)
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -133,14 +135,17 @@ Item {
       Row {
         id: row
         width: parent.width
-        spacing: Style.space(10)
+        spacing: root.overVideo ? 0 : Style.space(10)
 
         Pal {
           id: noticePal
-          width: Style.space(56)
+          visible: !root.overVideo
+          width: root.overVideo ? 0 : Style.space(56)
           height: width
           shape: root.shape
-          motion: root.palMotion && root.open
+          motion: root.palMotion && root.open && !root.overVideo
+          moment: "react"
+          speaking: root.open && !root.overVideo
           hopToken: root.hopToken
           waveToken: root.waveToken
           shakeToken: root.shakeToken

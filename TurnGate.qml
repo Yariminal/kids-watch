@@ -195,6 +195,8 @@ Item {
           height: width
           shape: String((root.state && root.state.active_kid_shape) || "pawn")
           motion: !(root.state && root.state.pal_motion === false) && root.waiting
+          moment: "react"
+          speaking: root.waiting
           waveToken: root.waveToken
         }
 

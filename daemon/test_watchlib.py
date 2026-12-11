@@ -1083,8 +1083,9 @@ class TurnHandoff(unittest.TestCase):
                 self.assertEqual(kids_watch.dispatch(store, ["handoff-password"]), 0)
                 view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
                 self.assertFalse(view["handoff_pending"])
-                moment = json.loads(Path(tmp, ".local/state/kids-watch/moment.json").read_text())
-                self.assertEqual(moment["title"], "Jo's turn")
+                moment_path = Path(tmp, ".local/state/kids-watch/moment.json")
+                if moment_path.exists():
+                    self.assertFalse(json.loads(moment_path.read_text() or "{}").get("token"))
                 self.assertTrue(str(kids_watch._notice_path()).startswith(tmp))
 
                 store.update(arm)
@@ -1931,6 +1932,136 @@ class PalCompanion(unittest.TestCase):
         robot = manifest["robot"]
         self.assertEqual(glow_h, robot["H"])
         self.assertEqual(glow_w, robot["W"] * robot["N"])
+
+
+class OneNotice(unittest.TestCase):
+    def test_one_card_replaces_and_a_stack_leaves_first(self):
+        self.assertEqual(kids_watch.slot_for([8], 3), (8, []))
+        self.assertEqual(kids_watch.slot_for([], 0), (0, []))
+        self.assertEqual(kids_watch.slot_for([], "4"), (4, []))
+        self.assertEqual(kids_watch.slot_for([8, 9, 8], 3), (0, [8, 9]))
+        self.assertEqual(kids_watch.slot_for(["no", 0, 11], 2), (11, []))
+
+    def test_a_batch_shows_the_password_or_else_the_last_notice(self):
+        effects = [
+            {"type": "notify", "title": "Arbel's turn is over",
+             "body": "Enter the password to start Ella's turn."},
+            {"type": "pause", "player": "brave"},
+            {"type": "notify", "title": "Kids Watch", "body": "1 minute left in this turn"},
+        ]
+        chosen = kids_watch.single_notice(effects)
+        self.assertEqual(chosen["title"], "Arbel's turn is over")
+        self.assertEqual(
+            kids_watch.single_notice([
+                {"type": "notify", "title": "Checking this video", "body": "Baby Shark"},
+                {"type": "notify", "title": "This video is ok", "body": "Ok for this age"},
+            ])["title"],
+            "This video is ok",
+        )
+        self.assertIsNone(kids_watch.single_notice([{"type": "lock"}]))
+
+    def test_only_the_password_handoff_stays(self):
+        staying = kids_watch.notify_command(
+            "Arbel's turn is over",
+            "Enter the password to start Ella's turn.",
+            8, "/tmp/arbel.png", True,
+        )
+        self.assertIn("-e", staying)
+        self.assertIn("-u", staying)
+        self.assertEqual(staying[staying.index("-u") + 1], "critical")
+        self.assertNotIn("-t", staying)
+        self.assertEqual(staying[staying.index("-r") + 1], "8")
+        self.assertIn("string:image-path:/tmp/arbel.png", staying)
+
+        leaving = kids_watch.notify_command(
+            "Ella's turn", "The clock starts now.", 8, "", False,
+        )
+        self.assertIn("-e", leaving)
+        self.assertEqual(leaving[leaving.index("-u") + 1], "normal")
+        self.assertEqual(leaving[leaving.index("-t") + 1], "4000")
+        self.assertNotIn("-i", leaving)
+
+        self.assertTrue(kids_watch.password_handoff(
+            "This turn is over", "Enter the password to start Ella's turn.",
+        ))
+        self.assertTrue(kids_watch.password_handoff(
+            "Arbel’s turn is over", "Enter the password.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "Screen time is over for today", "Ask a parent to add more time.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "Ella's turn", "The clock starts now.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "This video is not for this age", "Blocked",
+        ))
+
+    def test_the_tile_is_the_named_kids_pal(self):
+        view = {
+            "active_kid_shape": "baseball",
+            "kids": [
+                {"name": "Arbel", "shape": "football"},
+                {"name": "Ella", "shape": "unicorn"},
+            ],
+        }
+        self.assertEqual(kids_watch.shape_for_notice(view, "Ella's turn"), "unicorn")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Arbel's turn is over"), "football")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Kids Watch"), "baseball")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Ella"), "baseball")
+        self.assertEqual(kids_watch.shape_for_notice({}, "Ella's turn"), "")
+        self.assertEqual(
+            kids_watch.password_notice({
+                "handoff_from_name": "Arbel",
+                "active_kid_name": "Ella",
+            }),
+            ("Arbel's turn is over", "Enter the password to start Ella's turn."),
+        )
+        self.assertEqual(
+            kids_watch.password_notice({"active_kid_name": "Ella"}),
+            ("This turn is over", "Enter the password to start Ella's turn."),
+        )
+        self.assertEqual(kids_watch.password_notice({}), ("", ""))
+
+    def test_a_pal_frame_is_one_png(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = kids_watch.Store(tmp)
+            path = kids_watch.pal_icon_path(store, "baseball")
+            width, height = _png_size(path)
+            self.assertEqual((width, height), (38, 38))
+            self.assertEqual(kids_watch.pal_icon_path(store, "baseball"), path)
+            self.assertEqual(kids_watch.pal_icon_path(store, "missing"), "")
+            self.assertTrue(str(path).startswith(tmp))
+
+    def test_a_test_home_does_not_post_a_toast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = kids_watch.Store(tmp)
+            moment = store.state_dir / "moment.json"
+            moment.parent.mkdir(parents=True, exist_ok=True)
+            moment.write_text(json.dumps({"token": "1796989210728", "kind": "turn"}))
+            sent = []
+
+            def refuse(*_args, **_kwargs):
+                sent.append(True)
+                raise AssertionError("notify-send")
+
+            previous = kids_watch.subprocess.run
+            kids_watch.subprocess.run = refuse
+            saved = os.environ.get("KIDS_WATCH_HOME")
+            os.environ["KIDS_WATCH_HOME"] = tmp
+            try:
+                self.assertEqual(
+                    kids_watch.notify(store, "Ella's turn", "The clock starts now.", False),
+                    0,
+                )
+            finally:
+                kids_watch.subprocess.run = previous
+                if saved is None:
+                    os.environ.pop("KIDS_WATCH_HOME", None)
+                else:
+                    os.environ["KIDS_WATCH_HOME"] = saved
+            self.assertEqual(sent, [])
+            self.assertEqual(json.loads(moment.read_text()), {})
 
 
 if __name__ == "__main__":

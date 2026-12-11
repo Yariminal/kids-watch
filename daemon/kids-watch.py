@@ -183,57 +183,403 @@ def _merge_state(raw, now):
     return state
 
 
-def run_effects(effects):
+PAL_SHAPES = (
+    "pawn", "football", "baseball", "basketball",
+    "car", "unicorn", "tractor", "robot", "doll",
+)
+
+
+def run_effects(store, effects):
     for effect in effects:
-        kind = effect.get("type")
-        if kind == "notify":
-            notify(effect.get("title") or "Kids Watch", effect.get("body") or "", effect.get("critical"))
-        elif kind == "lock":
+        kind = effect.get("type") if isinstance(effect, dict) else None
+        if kind == "lock":
             lock_session()
         elif kind == "pause":
             pause_player(effect.get("player") or "")
         elif kind == "play":
             play_player(effect.get("player") or "")
+    # One batch shows one notice. A password handoff wins over a warning
+    # that crossed in the same breath, so the password card is the one up.
+    notice = single_notice(effects)
+    if notice:
+        notify(
+            store,
+            notice.get("title") or "Kids Watch",
+            notice.get("body") or "",
+            notice.get("critical"),
+        )
 
 
-def notify(title, body, critical=False):
-    kind = watchlib.notice_kind(title, body)
-    if kind:
-        _write_notice(kind, title, body)
-    level = "critical" if critical else "normal"
+def single_notice(effects):
+    """The one notice a batch may show. A password handoff beats the others."""
+    chosen = None
+    for effect in effects or []:
+        if not isinstance(effect, dict) or effect.get("type") != "notify":
+            continue
+        if password_handoff(effect.get("title"), effect.get("body")):
+            return effect
+        chosen = effect
+    return chosen
+
+
+def password_handoff(title, body):
+    """The toast that waits for the parent PIN. Every other notice expires."""
+    title = str(title or "")
+    body = str(body or "").lower()
+    if "password" not in body:
+        return False
+    return title == "This turn is over" or title.endswith("'s turn is over") or title.endswith("’s turn is over")
+
+
+def slot_for(live_ids, saved):
+    """Which card a new notice replaces, and which extras must leave first.
+
+    One live card is replaced in place, so nothing sits underneath it.
+    Several live cards are closed and have to finish leaving before the
+    next one is sent.
+    """
+    ids = []
+    for nid in live_ids or []:
+        try:
+            number = int(nid)
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number not in ids:
+            ids.append(number)
+    if len(ids) > 1:
+        return 0, ids
+    if len(ids) == 1:
+        return ids[0], []
     try:
-        subprocess.run(
-            ["notify-send", "-a", "Kids Watch", "-u", level,
-             watchlib.notification_text(title), watchlib.notification_text(body)],
-            timeout=5, check=False,
+        saved_id = int(saved or 0)
+    except (TypeError, ValueError):
+        saved_id = 0
+    return (saved_id if saved_id > 0 else 0), []
+
+
+def notify_command(title, body, replace, icon, handoff):
+    """One Kids Watch toast. A handoff stays; anything else expires.
+
+    Both are transient. A shell restart does not restore a card, which is
+    how a second copy used to sit under the new one. The daemon puts the
+    password card back if that turn is still waiting.
+    """
+    cmd = ["notify-send", "-a", "Kids Watch", "-p", "-e"]
+    if handoff:
+        cmd.extend(["-u", "critical"])
+    else:
+        cmd.extend(["-u", "normal", "-t", "4000"])
+    if replace:
+        cmd.extend(["-r", str(int(replace))])
+    if icon:
+        # -i is the tile. image-path is the same file, for a shell that
+        # keeps the path on the picture and a name on the icon.
+        cmd.extend(["-i", str(icon), "-h", f"string:image-path:{icon}"])
+    cmd.extend([str(title or "Kids Watch"), str(body or "")])
+    return cmd
+
+
+def shape_for_notice(view, title):
+    """The pal on the tile: the kid the line names, else the one whose turn it is."""
+    view = view if isinstance(view, dict) else {}
+    title = str(title or "")
+    for kid in view.get("kids") or []:
+        if not isinstance(kid, dict):
+            continue
+        name = str(kid.get("name") or "")
+        shape = str(kid.get("shape") or "")
+        if name and shape in PAL_SHAPES and (
+            title.startswith(name + "'") or title.startswith(name + "’")
+        ):
+            return shape
+    shape = str(view.get("active_kid_shape") or "")
+    return shape if shape in PAL_SHAPES else ""
+
+
+def pal_icon_path(store, shape):
+    """One frame of the kid's pal, for the toast tile. Empty when there is none."""
+    shape = str(shape or "")
+    if shape not in PAL_SHAPES:
+        return ""
+    src = HERE.parent / "pals" / shape / f"{shape}-slices.png"
+    manifest_path = HERE.parent / "pals" / "manifest.json"
+    if not src.is_file() or not manifest_path.is_file():
+        return ""
+    try:
+        meta = json.loads(manifest_path.read_text(encoding="utf-8"))[shape]
+        width = int(meta["W"])
+        height = int(meta["H"])
+        count = int(meta["N"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return ""
+    if width <= 0 or height <= 0 or count <= 0:
+        return ""
+    dest_dir = store.state_dir / "pal-icons"
+    dest = dest_dir / f"{shape}.png"
+    try:
+        if dest.is_file() and dest.stat().st_mtime >= src.stat().st_mtime:
+            return str(dest)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        frame = count // 2
+        result = subprocess.run(
+            ["magick", str(src), "-crop", f"{width}x{height}+{frame * width}+0", "+repage", str(dest)],
+            timeout=5, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0 or not dest.is_file():
+        return ""
+    try:
+        os.chmod(dest, 0o644)
+    except OSError:
         pass
+    return str(dest)
+
+
+def live_kids_notice_ids():
+    """Ids of Kids Watch toasts on the real desktop. Tests never read that list."""
+    if os.environ.get("KIDS_WATCH_HOME"):
+        return []
+    path = Path.home() / ".local" / "state" / "omarchy" / "notifications" / "live.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    ids = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("app") != "Kids Watch" and row.get("source") != "Kids Watch":
+            continue
+        try:
+            nid = int(row.get("originalId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if nid > 0 and nid not in ids:
+            ids.append(nid)
+    return ids
+
+
+def live_kids_notices():
+    if os.environ.get("KIDS_WATCH_HOME"):
+        return []
+    path = Path.home() / ".local" / "state" / "omarchy" / "notifications" / "live.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    kept = []
+    for row in rows:
+        if isinstance(row, dict) and (row.get("app") == "Kids Watch" or row.get("source") == "Kids Watch"):
+            kept.append(row)
+    return kept
+
+
+def close_notification(nid):
+    try:
+        subprocess.run(
+            ["busctl", "--user", "call",
+             "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+             "org.freedesktop.Notifications", "CloseNotification", "u", str(int(nid))],
+            timeout=2, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+
+def _wait_until_ids_gone(ids, timeout=0.7):
+    wanted = {int(nid) for nid in ids}
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not wanted.intersection(live_kids_notice_ids()):
+            # The row drops when the close starts. The card is still
+            # sliding out, and a new one on top of that is the peek.
+            time.sleep(0.3)
+            return
+        time.sleep(0.05)
+
+
+def _notice_id_path(store):
+    return store.state_dir / "notice-id"
+
+
+def read_notice_id(store):
+    try:
+        text = _notice_id_path(store).read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    return int(text) if text.isdigit() else 0
+
+
+def write_notice_id(store, nid):
+    path = _notice_id_path(store)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(f"{int(nid)}\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass
+
+
+def _clear_moment():
+    """Drop the corner card. The toast is the one notice."""
+    path = _notice_path()
+    try:
+        if not path.exists():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text("{}\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _view_for_icon(store):
+    try:
+        view = json.loads(store.state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return view if isinstance(view, dict) else {}
+
+
+def notify(store, title, body, _critical=False):
+    title = watchlib.notification_text(title)
+    body = watchlib.notification_text(body)
+    # The corner card is the same moment. Clear it before the toast, so it
+    # cannot sit underneath.
+    _clear_moment()
+    if os.environ.get("KIDS_WATCH_HOME"):
+        # A test home must not post on the real desktop.
+        return 0
+    # Only the password handoff stays up. A critical video or time warning
+    # still expires, so it cannot sit on the deck until the next shell start.
+    # The words only keep the card up while that turn is actually waiting.
+    # A leftover password line after the clock has started expires.
+    view = _view_for_icon(store)
+    handoff = password_handoff(title, body) and bool(view.get("handoff_pending"))
+    if not handoff and _password_card_is_up(store):
+        return 0
+    icon = pal_icon_path(store, shape_for_notice(view, title))
+    replace, closing = slot_for(live_kids_notice_ids(), read_notice_id(store))
+    if closing:
+        for nid in closing:
+            close_notification(nid)
+        _wait_until_ids_gone(closing)
+        replace = 0
+    cmd = notify_command(title, body, replace, icon, handoff)
+    try:
+        result = subprocess.run(
+            cmd, timeout=5, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    printed = (result.stdout or "").strip().splitlines()
+    nid = int(printed[-1]) if printed and printed[-1].isdigit() else replace
+    if nid:
+        write_notice_id(store, nid)
+    return nid
+
+
+def _password_card_is_up(store):
+    """True while the password toast is the card on screen and the turn is waiting."""
+    if not _view_for_icon(store).get("handoff_pending"):
+        return False
+    return any(
+        password_handoff(row.get("summary"), row.get("body"))
+        for row in live_kids_notices()
+    )
+
+
+def _row_id(row):
+    try:
+        return int(row.get("originalId") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def password_notice(view):
+    """The one card that waits for the parent PIN. Empty when nobody is next."""
+    view = view if isinstance(view, dict) else {}
+    nxt = str(view.get("active_kid_name") or "")
+    if not nxt:
+        return "", ""
+    before = str(view.get("handoff_from_name") or "")
+    title = f"{before}'s turn is over" if before else "This turn is over"
+    return title, f"Enter the password to start {nxt}'s turn."
+
+
+def shell_pid():
+    """The running shell, once its notification bus is up. Empty in tests."""
+    if os.environ.get("KIDS_WATCH_HOME"):
+        return ""
+    try:
+        bus = subprocess.run(
+            ["busctl", "--user", "--quiet", "status", "org.freedesktop.Notifications"],
+            timeout=2, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        listed = subprocess.run(
+            ["pgrep", "-x", "quickshell"],
+            timeout=2, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if bus.returncode != 0:
+        return ""
+    pids = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip().isdigit()]
+    return pids[0] if len(pids) == 1 else ""
+
+
+def adopt_live_notice(store):
+    """One Kids Watch card, with the pal on its tile. Does not touch the turn.
+
+    Returns False when a waiting password card could not be posted, so the
+    caller tries again once the shell is actually up.
+    """
+    if os.environ.get("KIDS_WATCH_HOME"):
+        return True
+    _clear_moment()
+    view = _view_for_icon(store)
+    rows = live_kids_notices()
+    if view.get("handoff_pending"):
+        title, body = password_notice(view)
+        if not title:
+            return True
+        if len(rows) > 1:
+            closing = [_row_id(row) for row in rows if _row_id(row) > 0]
+            for nid in closing:
+                close_notification(nid)
+            _wait_until_ids_gone(closing)
+        return bool(notify(store, title, body, True))
+    if not rows:
+        return True
+    if len(rows) > 1:
+        closing = [_row_id(row) for row in rows[:-1] if _row_id(row) > 0]
+        for nid in closing:
+            close_notification(nid)
+        _wait_until_ids_gone(closing)
+    keep = rows[-1]
+    title = str(keep.get("summary") or "")
+    body = str(keep.get("body") or "")
+    if not title and not body:
+        return True
+    notify(store, title, body, False)
+    return True
 
 
 def _notice_path():
     # Tests set KIDS_WATCH_HOME. A notice must not land on the real desktop.
     home = Path(os.environ.get("KIDS_WATCH_HOME") or Path.home())
     return home / ".local" / "state" / "kids-watch" / "moment.json"
-
-
-def _write_notice(kind, title, body):
-    """Tell the shell to show the pal for this notice. The desktop toast stays."""
-    path = _notice_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "token": str(int(time.time() * 1000)),
-            "kind": kind,
-            "title": watchlib.notification_text(title),
-            "body": watchlib.notification_text(body),
-        }
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except OSError:
-        pass
 
 
 def retire_notice(store, token):
@@ -587,11 +933,23 @@ def run_daemon(store):
         return config, state, [], False
 
     store.update(drop_stuck_quiz)
+    seen_shell = ""
+
+    def note_shell():
+        nonlocal seen_shell
+        pid = shell_pid()
+        if not pid or pid == seen_shell:
+            return
+        if adopt_live_notice(store):
+            seen_shell = pid
+
+    note_shell()
 
     while not stop["flag"]:
         time.sleep(TICK_SEC)
         if stop["flag"]:
             break
+        note_shell()
         # The service starts without the desktop session. Idle and window
         # titles both depend on it, and the clock does not count without idle.
         ensure_desktop_session()
@@ -664,7 +1022,7 @@ def run_daemon(store):
             return config, state, effects, counting
 
         _config, state, effects, _view = store.update(mutate)
-        run_effects(effects)
+        run_effects(store, effects)
         hold_check = (state.get("video") or {}).get("status") in ("checking", "blocked")
 
         if job is not None and not job["thread"].is_alive():
@@ -685,7 +1043,7 @@ def run_daemon(store):
                     return config, state, out, still_counting(config, state)
 
                 _c, state, effects, _v = store.update(apply)
-                run_effects(effects)
+                run_effects(store, effects)
                 store.log({
                     "event": "verdict",
                     "id": video_id,
@@ -734,7 +1092,7 @@ def run_daemon(store):
                         return config, state, out, still_counting(config, state)
 
                     _c, state, effects, _v = store.update(apply_quick)
-                    run_effects(effects)
+                    run_effects(store, effects)
                     store.log({"event": "verdict", "id": video_id, "status": "blocked", "reason": quick["reason"], "by": "keyword"})
                     continue
 
@@ -851,7 +1209,7 @@ def _game_listen(store, args):
     except watchlib.CommandError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    run_effects(effects)
+    run_effects(store, effects)
     print(json.dumps(view))
     return 0
 
@@ -1046,7 +1404,7 @@ def dispatch(store, args):
     except IndexError:
         print("Missing argument", file=sys.stderr)
         return 1
-    run_effects(effects)
+    run_effects(store, effects)
     print(json.dumps(view))
     return 0
 

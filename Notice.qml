@@ -72,7 +72,15 @@ Item {
     }
     if (!parsed || typeof parsed !== "object") return
     var token = String(parsed.token || "")
-    if (!token) return
+    // An empty file means the toast is the notice. This card has to go,
+    // or it stays peeking under the next one.
+    if (!token) {
+      if (open) {
+        open = false
+        hideTimer.stop()
+      }
+      return
+    }
     var age = ageOf(token)
     // A moment that has passed closes, including one left over from before
     // this shell started. The file is cleared so a restart cannot bring it back.

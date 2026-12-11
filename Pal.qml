@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Window
 import Quickshell.Io
 import qs.Commons
 
@@ -8,6 +7,11 @@ import qs.Commons
 // stack on a hinge. Idle life is a per-slice lean, plus a pose strip that
 // shares the body's pivot. One outline goes around the finished stack.
 // Motion off, and a pal narrower than 30, holds a three-quarter view.
+//
+// Slices are drawn straight from the strips into the one visible canvas, in
+// logical pixels. Copying one canvas into another goes through device pixels,
+// and on a fractional display Screen.devicePixelRatio (the rounded output
+// scale) is not the scale the window renders at, so that copy misses the pal.
 Item {
   id: root
 
@@ -84,63 +88,66 @@ Item {
   property var poses: ({})
   property var emissives: ({})
   property var asserted: ({})
-  property int cropX: 0
-  property int cropY: 0
-  property int cropW: 0
-  property int cropH: 0
-  // Crop edges are device pixels. The hero's layout math is logical pixels.
-  property real bufferScale: 1
+
+  readonly property real unit: Math.min(width, height) / 100
+  // Per-shape fit, so a pal keeps one size through a full turn.
+  readonly property var fitBox: layoutFor(drawnShape, width, height)
+  readonly property real liftY: {
+    var y = settleY
+    if (!shakeLive) {
+      y += bob * unit
+      if (hopLive) y += -14 * 4 * hopP * (1 - hopP) * unit
+    }
+    return y
+  }
+  readonly property real liftX: shakeLive ? 8 * Math.sin(shakeP * Math.PI * 6) * (1 - shakeP) * unit : 0
+  readonly property real hopSquash: (hopLive && (hopP < 0.12 || hopP > 0.88)) ? 0.9 : 1
+  readonly property real shadowLift: bob < 0 ? Math.min(1, -bob / 3.5) : 0
+  readonly property real shadowApex: hopLive ? 4 * hopP * (1 - hopP) : 0
+  readonly property real shadowSpread: (1 - 0.2 * shadowLift) * (hopLive ? (1 - 0.3 * shadowApex) : 1)
+  readonly property real shadowBase: speaking ? 0.36 : 0.2
+  readonly property real shadowFade: Math.max(0.08, shadowBase - 0.10 * Math.max(shadowLift, shadowApex * 0.45)) / shadowBase
+  // Repaint only when the drawn pixels change. Bob, hop, shake and settle move
+  // the canvas instead, and the turn is stepped so an idle spin stays cheap.
+  readonly property string frameKey: {
+    var top = sliceLean(37, 38)
+    var spins = (wheelAngle + wheelBoost * Math.PI * 2) / (Math.PI * 2) * 8
+    return [
+      drawnShape, pose, width, height,
+      Math.round(bodyTurn() / (1.5 * Math.PI / 180)),
+      Math.round(top[0] * 4), Math.round(top[1] * 4),
+      Math.floor(spins), Math.round(doorAngle * 24),
+      (seated && speaking && drawnShape === "robot") ? Math.round(glow * 12) : -1
+    ].join("|")
+  }
 
   implicitWidth: 64
   implicitHeight: 64
 
-  Component.onCompleted: {
-    drawnShape = shape
-    var xhr = new XMLHttpRequest()
-    xhr.open("GET", Qt.resolvedUrl("pals/manifest.json"))
-    xhr.onreadystatechange = function() {
-      if (xhr.readyState === XMLHttpRequest.DONE && xhr.responseText)
-        root.applyManifest(xhr.responseText)
-    }
-    xhr.send()
-  }
+  Component.onCompleted: drawnShape = shape
 
   onShapeChanged: holdShape()
-  onYawChanged: art.requestPaint()
   onExtraYawChanged: {
     if (queuedShape !== "" && extraYaw >= Math.PI)
       drawnShape = queuedShape
-    art.requestPaint()
   }
-  onBobChanged: view.requestPaint()
-  onHopPChanged: view.requestPaint()
-  onShakePChanged: view.requestPaint()
-  onSettleYChanged: view.requestPaint()
-  onGlowChanged: if (speaking && drawnShape === "robot") art.requestPaint()
+  onFrameKeyChanged: art.requestPaint()
+  onFitBoxChanged: { art.requestPaint(); ground.requestPaint() }
   onDrawnShapeChanged: {
     pose = 0
     doorAngle = 0
     applySeat()
     art.requestPaint()
+    ground.requestPaint()
   }
-  onWidthChanged: { syncMotion(); view.requestPaint() }
-  onHeightChanged: view.requestPaint()
+  onWidthChanged: { syncMotion(); ground.requestPaint() }
+  onHeightChanged: ground.requestPaint()
   onVisibleChanged: syncMotion()
   onMotionChanged: syncMotion()
-  onMomentChanged: applySeat()
-  onGazeChanged: applySeat()
-  onSpeakingChanged: applySeat()
+  onMomentChanged: { applySeat(); ground.requestPaint() }
+  onGazeChanged: { applySeat(); ground.requestPaint() }
+  onSpeakingChanged: { applySeat(); ground.requestPaint() }
   onLiveSeatChanged: applySeat()
-  onRollChanged: art.requestPaint()
-  onRollBurstChanged: art.requestPaint()
-  onWheelAngleChanged: art.requestPaint()
-  onWheelBoostChanged: art.requestPaint()
-  onDoorAngleChanged: art.requestPaint()
-  onSwayPhaseChanged: art.requestPaint()
-  onLeanChanged: art.requestPaint()
-  onNudgeChanged: art.requestPaint()
-  onNodChanged: art.requestPaint()
-  onPoseChanged: art.requestPaint()
   onHopTokenChanged: if (seated && hopToken > 0 && moment !== "verdict") startHop()
   onWaveTokenChanged: if (seated && waveToken > 0 && moment !== "verdict") startWave()
   onShakeTokenChanged: if (seated && shakeToken > 0 && moment !== "verdict") startShake()
@@ -659,53 +666,44 @@ Item {
     ctx.closePath()
   }
 
+  // Fit from the pal's footprint radius (manifest `radius`), with room for the
+  // sway and the outline, so the scale does not change as the stack turns.
+  function layoutFor(kind, w, h) {
+    var meta = stackMeta[kind] || stackMeta.pawn
+    var u = Math.min(w, h) / 100
+    var ox = (w - u * 100) / 2
+    var oy = (h - u * 100) / 2
+    if (!meta || !(u > 0))
+      return { fit: 0, x: w / 2, y: h / 2, bottom: h, reach: 0 }
+    var reach = (meta.radius > 0 ? meta.radius : Math.hypot((meta.W + 1) * 0.5, (meta.H + 1) * 0.5)) + 1
+    var spare = 4
+    var up = (meta.N - 1) * stackSpacing + reach * stackSquash + spare
+    var down = reach * stackSquash + 1.5
+    var fit = Math.min(84 * u / (2 * (reach + spare)), 86 * u / (up + down))
+    var bottom = oy + 95 * u
+    return { fit: fit, x: ox + 50 * u, y: bottom - down * fit, bottom: bottom, reach: reach }
+  }
+
   function blitSlice(ctx, url, sx, sw, sh, body, bodyZ, anchorX, anchorY, pivotX, pivotY, partAngle) {
-    var bN = body.N
     var bcx = (body.W - 1) * 0.5
     var bcy = (body.H - 1) * 0.5
-    var rad = Math.hypot(bcx + 1, bcy + 1) + 2
-    var baseY = 8 + (bN - 1) * stackSpacing + rad * stackSquash
-    var shift = sliceLean(bodyZ, bN)
+    var shift = sliceLean(bodyZ, body.N)
     ctx.save()
-    ctx.translate(art.canvasSize.width / 2, baseY - Math.round(bodyZ * stackSpacing))
+    ctx.translate(0, -Math.round(bodyZ * stackSpacing))
     ctx.scale(1, stackSquash)
     ctx.rotate(bodyTurn())
     ctx.translate(anchorX - bcx + shift[0], anchorY - bcy + shift[1])
     ctx.rotate(partAngle)
     ctx.translate(-pivotX, -pivotY)
-    // Source rect is strip pixels. reset() keeps the display scale from
-    // stretching one slice across the next frames.
     ctx.drawImage(url, sx, 0, sw, sh, 0, 0, sw, sh)
     ctx.restore()
   }
 
-  function paintArt(ctx) {
-    // The context otherwise scales the source rectangle by the screen scale,
-    // so a 32px slice reads as several frames blended into one dark smear.
-    ctx.reset()
-    var bw = art.canvasSize.width
-    var bh = art.canvasSize.height
-    ctx.clearRect(0, 0, bw, bh)
-    ctx.imageSmoothingEnabled = false
-    var kind = drawnShape || "pawn"
-    if (!stackMeta[kind]) kind = "pawn"
-    var meta = stackMeta[kind]
-    var url = bodyUrl(kind)
-    var img = sheetFor(kind)
-    if (!meta || !art.isImageLoaded(url)) {
-      cropW = 0
-      return
-    }
-    if (img && img.status === Image.Ready) {
-      assertStrip(kind, img)
-      if (!asserted[kind]) {
-        cropW = 0
-        return
-      }
-    }
+  function paintStack(ctx, kind, meta, box, dx, dy, lit) {
     var n = meta.N
     var sw = meta.W
     var sh = meta.H
+    var url = bodyUrl(kind)
     var posed = poseUrl(kind)
     var usePose = pose > 0 && art.isImageLoaded(posed)
     var frame = usePose ? Math.max(0, Math.min(3, pose)) : 0
@@ -713,22 +711,61 @@ Item {
     var bcx = (sw - 1) * 0.5
     var bcy = (sh - 1) * 0.5
     var z
-    for (z = 0; z < n; z++) {
-      var sx = (frame * n + z) * sw
-      blitSlice(ctx, src, sx, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
-    }
-    if (kind === "robot" && seated && speaking) {
+    ctx.save()
+    ctx.translate(box.x + dx, box.y + dy)
+    ctx.scale(box.fit, box.fit)
+    for (z = 0; z < n; z++)
+      blitSlice(ctx, src, (frame * n + z) * sw, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
+    if (lit && kind === "robot" && seated && speaking) {
       var glowSrc = glowUrl("robot")
       if (art.isImageLoaded(glowSrc)) {
-        ctx.save()
         ctx.globalAlpha = Math.max(0.6, Math.min(1, root.glow))
         for (z = 0; z < n; z++)
           blitSlice(ctx, glowSrc, z * sw, sw, sh, meta, z, bcx, bcy, bcx, bcy, 0)
-        ctx.restore()
+        ctx.globalAlpha = 1
       }
     }
     paintHinges(ctx, kind, meta)
-    outlineArt(ctx, bw, bh)
+    ctx.restore()
+  }
+
+  function paintArt(ctx) {
+    // reset() drops any transform left on the context. The paint device still
+    // scales by its own ratio, so coordinates here stay logical pixels, and a
+    // slice's source rect stays in strip pixels. Copying a second canvas would
+    // use device pixels, and Screen.devicePixelRatio on this display is 3
+    // while the output is 8/3, which cropped the stack down to a sliver.
+    ctx.reset()
+    ctx.imageSmoothingEnabled = false
+    var w = art.width
+    var h = art.height
+    ctx.clearRect(0, 0, w, h)
+    var kind = drawnShape || "pawn"
+    if (!stackMeta[kind]) kind = "pawn"
+    var meta = stackMeta[kind]
+    if (!meta || !art.isImageLoaded(bodyUrl(kind))) return
+    var img = sheetFor(kind)
+    if (img && img.status === Image.Ready) {
+      assertStrip(kind, img)
+      if (!asserted[kind]) return
+    }
+    var box = layoutFor(kind, w, h)
+    if (!(box.fit > 0)) return
+    // One outline around the finished stack: the stack nudged one art pixel
+    // each way, flattened to the outline colour, then the stack on top.
+    var o = Math.max(0.5, box.fit)
+    var offsets = [[-o, 0], [o, 0], [0, -o], [0, o]]
+    var i
+    ctx.save()
+    ctx.globalCompositeOperation = "source-over"
+    for (i = 0; i < offsets.length; i++)
+      paintStack(ctx, kind, meta, box, offsets[i][0], offsets[i][1], false)
+    ctx.globalCompositeOperation = "source-in"
+    ctx.fillStyle = Qt.rgba(24 / 255, 28 / 255, 36 / 255, 1)
+    ctx.fillRect(0, 0, w, h)
+    ctx.globalCompositeOperation = "source-over"
+    paintStack(ctx, kind, meta, box, 0, 0, true)
+    ctx.restore()
   }
 
   function paintHinges(ctx, kind, body) {
@@ -762,94 +799,26 @@ Item {
     }
   }
 
-  function outlineArt(ctx, bw, bh) {
-    // The crop used to be read back with getImageData. On this screen that
-    // walks a 320 buffer for about half a minute, so the hero never appears.
-    // The stack's place in the canvas is known, so the crop is that box.
-    var meta = stackMeta[drawnShape] || stackMeta.pawn
-    if (!meta) {
-      cropW = 0
-      cropH = 0
-      return
-    }
-    var scale = Screen.devicePixelRatio
-    if (!(scale > 0)) scale = 1
-    bufferScale = scale
-    var theta = bodyTurn()
-    var c = Math.abs(Math.cos(theta))
-    var s = Math.abs(Math.sin(theta))
-    // One pixel past the slice so the rotated corners are not clipped.
-    var hx = meta.W * 0.5 + 1
-    var hy = meta.H * 0.5 + 1
-    var ex = hx * c + hy * s
-    var ey = (hx * s + hy * c) * stackSquash
-    if (Math.abs(doorAngle) > 0.05) ex += 6
-    var bcx = (meta.W - 1) * 0.5
-    var bcy = (meta.H - 1) * 0.5
-    var rad = Math.hypot(bcx + 1, bcy + 1) + 2
-    var baseY = 8 + (meta.N - 1) * stackSpacing + rad * stackSquash
-    var top = baseY - (meta.N - 1) * stackSpacing - ey
-    var left = bw / 2 - ex
-    var logicalW = ex * 2
-    var logicalH = (baseY + ey) - top
-    cropX = Math.max(0, Math.round(left * scale))
-    cropY = Math.max(0, Math.round(Math.max(0, top) * scale))
-    cropW = Math.max(1, Math.round(logicalW * scale))
-    cropH = Math.max(1, Math.round(logicalH * scale))
-  }
-
-  function paintView(ctx, w, h) {
+  // Drawn once per shape, size and seat. Bob and hop scale and fade it.
+  function paintGround(ctx, w, h) {
+    ctx.reset()
     ctx.clearRect(0, 0, w, h)
-    ctx.imageSmoothingEnabled = false
-    var unit = Math.min(w, h) / 100
-    var ox = (w - unit * 100) / 2
-    var oy = (h - unit * 100) / 2
-
-    if (w >= 30) {
-      var lift = bob < 0 ? Math.min(1, -bob / 3.5) : 0
-      var apex = hopLive ? (4 * hopP * (1 - hopP)) : 0
-      var childsGo = (moment === "teach" && gaze === "pad") || (moment === "read" && gaze === "story")
-      var tight = speaking ? 0.7 : (childsGo ? 1.22 : 1)
-      var shadowW = (1 - 0.2 * lift) * (hopLive ? (1 - 0.3 * apex) : 1) * tight
-      var shadowA = (speaking ? 0.36 : 0.2) - 0.10 * Math.max(lift, apex * 0.45)
-      ctx.save()
-      ctx.translate(ox + 50 * unit, oy + 91 * unit)
-      ctx.scale(unit * shadowW, unit)
-      traceEllipse(ctx, 0, 0, speaking ? 18 : 28, speaking ? 3.2 : 4.5, 0)
-      ctx.fillStyle = Qt.rgba(0, 0, 0, Math.max(0.08, shadowA))
+    if (w < 30) return
+    var box = fitBox
+    if (!(box.fit > 0)) return
+    var u = Math.min(w, h) / 100
+    var childsGo = (moment === "teach" && gaze === "pad") || (moment === "read" && gaze === "story")
+    var tight = speaking ? 0.7 : (childsGo ? 1.22 : 1)
+    var rx = Math.min(36 * u, box.reach * box.fit * 0.95) * tight
+    var cy = box.bottom - 3 * u
+    traceEllipse(ctx, box.x, cy, rx, (speaking ? 3.2 : 4.5) * u, 0)
+    ctx.fillStyle = Qt.rgba(0, 0, 0, shadowBase)
+    ctx.fill()
+    if (speaking) {
+      traceEllipse(ctx, box.x, cy, rx * 16 / 18, 3.0 * u, 0)
+      ctx.fillStyle = Qt.rgba(inkColor.r, inkColor.g, inkColor.b, 0.34)
       ctx.fill()
-      if (speaking) {
-        ctx.fillStyle = Qt.rgba(inkColor.r, inkColor.g, inkColor.b, 0.34)
-        traceEllipse(ctx, 0, 0, 16, 3.0, 0)
-        ctx.fill()
-      }
-      ctx.restore()
     }
-
-    if (cropW < 1 || cropH < 1) return
-    var scale = bufferScale > 0 ? bufferScale : 1
-    var lw = cropW / scale
-    var lh = cropH / scale
-    var yScreen = settleY
-    if (!shakeLive) {
-      yScreen += bob * unit
-      if (hopLive)
-        yScreen += (-14 * 4 * hopP * (1 - hopP)) * unit
-    }
-    var xScreen = shakeLive ? (8 * Math.sin(shakeP * Math.PI * 6) * (1 - shakeP)) * unit : 0
-    var hopSquash = (hopLive && (hopP < 0.12 || hopP > 0.88)) ? 0.9 : 1
-    var fit = Math.min((78 * unit) / lw, (76 * unit) / lh)
-    var dw = Math.max(1, Math.round(lw * fit))
-    var dh = Math.max(1, Math.round(lh * fit * hopSquash))
-    var groundX = ox + 50 * unit + xScreen
-    var groundY = oy + 88 * unit + yScreen
-    var pivotInCrop = (art.width / 2) - (cropX / scale)
-    var dx = Math.round(groundX - pivotInCrop * (dw / lw))
-    var dy = Math.round(groundY - dh)
-    // Source rect is device pixels. fillRect is scaled by the screen scale,
-    // but this drawImage destination is not, so the size is passed in device
-    // pixels or the stack paints at a fraction of the hero box.
-    ctx.drawImage(art, cropX, cropY, cropW, cropH, dx, dy, Math.round(dw * scale), Math.round(dh * scale))
   }
 
   Timer {
@@ -1130,25 +1099,38 @@ Item {
   }
 
   Canvas {
-    id: art
-    width: 320
-    height: 320
-    canvasSize: Qt.size(320, 320)
-    opacity: 0
+    id: ground
+    anchors.fill: parent
+    visible: root.width >= 30
     antialiasing: false
-    Component.onCompleted: root.loadStrips()
-    onImageLoaded: requestPaint()
-    onPaint: root.paintArt(getContext("2d"))
-    onPainted: view.requestPaint()
+    opacity: root.shadowFade
+    transform: Scale {
+      origin.x: root.fitBox.x
+      origin.y: root.fitBox.bottom
+      xScale: root.shadowSpread
+    }
+    onPaint: root.paintGround(getContext("2d"), width, height)
   }
 
   Canvas {
-    id: view
-    anchors.fill: parent
+    id: art
+    width: root.width
+    height: root.height
+    x: root.liftX
+    y: root.liftY
     antialiasing: false
-    onPaint: root.paintView(getContext("2d"), width, height)
+    smooth: false
+    transform: Scale {
+      origin.x: root.fitBox.x
+      origin.y: root.fitBox.bottom
+      yScale: root.hopSquash
+    }
+    onImageLoaded: requestPaint()
+    onPaint: root.paintArt(getContext("2d"))
     Component.onCompleted: {
+      root.loadStrips()
       requestPaint()
+      ground.requestPaint()
       root.syncMotion()
     }
   }

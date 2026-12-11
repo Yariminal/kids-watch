@@ -1083,6 +1083,10 @@ class TurnHandoff(unittest.TestCase):
                 self.assertEqual(kids_watch.dispatch(store, ["handoff-password"]), 0)
                 view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
                 self.assertFalse(view["handoff_pending"])
+                moment_path = Path(tmp, ".local/state/kids-watch/moment.json")
+                if moment_path.exists():
+                    self.assertFalse(json.loads(moment_path.read_text() or "{}").get("token"))
+                self.assertTrue(str(kids_watch._notice_path()).startswith(tmp))
 
                 store.update(arm)
                 os.environ["KIDS_WATCH_PIN"] = ""
@@ -1776,6 +1780,54 @@ class SessionDiscovery(unittest.TestCase):
         self.assertEqual(empty, {})
 
 
+class NoticeLifetime(unittest.TestCase):
+    def test_retiring_a_passed_notice_leaves_the_turn_and_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = kids_watch.Store(home)
+            config_dir = home / ".config" / "kids-watch"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.json"
+            config_path.write_text(json.dumps({
+                "pin": watchlib.hash_pin("1234"),
+                "kids": [{"id": "arbel", "name": "Arbel", "age": 5}],
+            }))
+            state_dir = home / ".local" / "state" / "kids-watch"
+            state_dir.mkdir(parents=True)
+            state_path = state_dir / "state.json"
+            state_path.write_text(json.dumps({
+                "active_kid": "arbel",
+                "handoff": {"pending": False, "from": "ella", "to": "arbel"},
+            }))
+            moment_path = state_dir / "moment.json"
+            moment_path.write_text(json.dumps({
+                "token": "1796989210728",
+                "kind": "turn",
+                "title": "Next turn",
+                "body": "Arbel's turn",
+            }))
+            config_before = config_path.read_text()
+            state_before = state_path.read_text()
+
+            self.assertTrue(kids_watch.retire_notice(store, "1796989210728"))
+            self.assertEqual(json.loads(moment_path.read_text()), {})
+            self.assertEqual(config_path.read_text(), config_before)
+            self.assertEqual(state_path.read_text(), state_before)
+
+            moment_path.write_text(json.dumps({
+                "token": "1796989999999",
+                "kind": "turn",
+                "title": "Next turn",
+                "body": "Ella's turn",
+            }))
+            self.assertFalse(kids_watch.retire_notice(store, "1796989210728"))
+            self.assertEqual(json.loads(moment_path.read_text())["token"], "1796989999999")
+            self.assertFalse(kids_watch.retire_notice(store, "not-a-token"))
+            self.assertEqual(json.loads(moment_path.read_text())["body"], "Ella's turn")
+            self.assertEqual(config_path.read_text(), config_before)
+            self.assertEqual(state_path.read_text(), state_before)
+
+
 class NoticeKind(unittest.TestCase):
     def test_the_pal_notices_and_nothing_else(self):
         self.assertEqual(watchlib.notice_kind("Checking this video", "Baby Shark"), "checking")
@@ -1791,6 +1843,225 @@ class NoticeKind(unittest.TestCase):
         self.assertEqual(watchlib.notice_kind("Screen time is over for today", "Ask a parent"), "time-up")
         self.assertEqual(watchlib.notice_kind("Learning games", "Yes! +1 min earned"), "game-won")
         self.assertEqual(watchlib.notice_kind("Kids Watch", "Something else"), "")
+
+
+def _png_size(path):
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError(f"{path} is not a png")
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+class PalCompanion(unittest.TestCase):
+    def test_seen_controls_stay_off_the_clock_and_the_question_level(self):
+        config = armed_config()
+        state = watchlib.default_state(at(9))
+        state["active_kid"] = "sam"
+        state["question_level"] = {"sam": 1, "jo": -1}
+        state["earned_sec"] = 90
+        state["bonus_sec"] = 15 * 60
+        watchlib.mark_pal_seen(state, "sam", "pad")
+        watchlib.mark_pal_seen(state, "sam", "pad")
+        watchlib.mark_pal_seen(state, "jo", "games")
+        self.assertEqual(state["pal_intro"]["sam"], ["pad"])
+        self.assertEqual(state["pal_intro"]["jo"], ["games"])
+        self.assertEqual(state["earned_sec"], 90)
+        self.assertEqual(state["bonus_sec"], 15 * 60)
+        self.assertEqual(state["question_level"]["sam"], 1)
+        with self.assertRaises(watchlib.CommandError):
+            watchlib.mark_pal_seen(state, "sam", "clock")
+        view = watchlib.decorate(config, state, 100, False)
+        self.assertEqual(view["pal_seen"], ["pad"])
+        self.assertEqual(view["earned_sec"], 90)
+        self.assertEqual(view["active_question_level"], 1)
+        state, _effects, _counting = watchlib.apply_tick(
+            config, state, {"locked": False, "idle": False}, at(9, day=23), 1
+        )
+        self.assertEqual(state["earned_sec"], 0)
+        self.assertEqual(state["pal_intro"]["sam"], ["pad"])
+        self.assertEqual(state["question_level"]["sam"], 1)
+
+    def test_a_fullscreen_youtube_covers_the_notice_corner(self):
+        youtube = {"class": "chromium", "title": "Baby Shark - YouTube", "fullscreen": True}
+        windowed = {"class": "chromium", "title": "Baby Shark - YouTube", "fullscreen": False}
+        game = {"class": "chromium", "title": "Poki | Poki", "fullscreen": True}
+        self.assertTrue(watchlib.youtube_covers_corner([youtube]))
+        self.assertFalse(watchlib.youtube_covers_corner([windowed]))
+        self.assertFalse(watchlib.youtube_covers_corner([game]))
+        self.assertFalse(watchlib.youtube_covers_corner(None))
+        state = watchlib.default_state(at(9))
+        watchlib.note_corner(state, [youtube])
+        self.assertTrue(state["video_fullscreen"])
+        self.assertTrue(watchlib.on_game_page(
+            {"title": "Puzzle | Poki", "url": "https://poki.com/en/g/puzzle"},
+            {"title": "ad"},
+            [game, youtube],
+        ))
+
+    def test_slice_strips_match_the_manifest(self):
+        root = Path(__file__).resolve().parents[1] / "pals"
+        manifest = json.loads((root / "manifest.json").read_text())
+        for shape, meta in (
+            ("pawn", manifest["pawn"]),
+            ("football", manifest["football"]),
+            ("baseball", manifest["baseball"]),
+            ("basketball", manifest["basketball"]),
+            ("car", manifest["car"]),
+            ("unicorn", manifest["unicorn"]),
+            ("tractor", manifest["tractor"]),
+            ("robot", manifest["robot"]),
+            ("doll", manifest["doll"]),
+        ):
+            self.assertEqual(meta["N"], 38)
+            width, height = _png_size(root / shape / f"{shape}-slices.png")
+            self.assertEqual(height, meta["H"])
+            self.assertEqual(width % meta["N"], 0)
+            self.assertEqual(width // meta["N"], meta["W"])
+        for name, meta in manifest["parts"].items():
+            folder, leaf = name.split("-", 1)
+            width, height = _png_size(root / folder / f"{name}.png")
+            rolls = meta["rolls"]
+            self.assertEqual(height, meta["H"])
+            self.assertEqual(width, meta["W"] * meta["N"] * rolls)
+        for shape, meta in manifest["poses"].items():
+            width, height = _png_size(root / shape / f"{shape}-pose.png")
+            body = manifest[shape]
+            self.assertEqual(height, body["H"])
+            self.assertEqual(width, body["W"] * body["N"] * meta["frames"])
+        glow_w, glow_h = _png_size(root / "robot" / "robot-emissive.png")
+        robot = manifest["robot"]
+        self.assertEqual(glow_h, robot["H"])
+        self.assertEqual(glow_w, robot["W"] * robot["N"])
+
+
+class OneNotice(unittest.TestCase):
+    def test_one_card_replaces_and_a_stack_leaves_first(self):
+        self.assertEqual(kids_watch.slot_for([8], 3), (8, []))
+        self.assertEqual(kids_watch.slot_for([], 0), (0, []))
+        self.assertEqual(kids_watch.slot_for([], "4"), (4, []))
+        self.assertEqual(kids_watch.slot_for([8, 9, 8], 3), (0, [8, 9]))
+        self.assertEqual(kids_watch.slot_for(["no", 0, 11], 2), (11, []))
+
+    def test_a_batch_shows_the_password_or_else_the_last_notice(self):
+        effects = [
+            {"type": "notify", "title": "Arbel's turn is over",
+             "body": "Enter the password to start Ella's turn."},
+            {"type": "pause", "player": "brave"},
+            {"type": "notify", "title": "Kids Watch", "body": "1 minute left in this turn"},
+        ]
+        chosen = kids_watch.single_notice(effects)
+        self.assertEqual(chosen["title"], "Arbel's turn is over")
+        self.assertEqual(
+            kids_watch.single_notice([
+                {"type": "notify", "title": "Checking this video", "body": "Baby Shark"},
+                {"type": "notify", "title": "This video is ok", "body": "Ok for this age"},
+            ])["title"],
+            "This video is ok",
+        )
+        self.assertIsNone(kids_watch.single_notice([{"type": "lock"}]))
+
+    def test_only_the_password_handoff_stays(self):
+        staying = kids_watch.notify_command(
+            "Arbel's turn is over",
+            "Enter the password to start Ella's turn.",
+            8, "/tmp/arbel.png", True,
+        )
+        self.assertIn("-e", staying)
+        self.assertIn("-u", staying)
+        self.assertEqual(staying[staying.index("-u") + 1], "critical")
+        self.assertNotIn("-t", staying)
+        self.assertEqual(staying[staying.index("-r") + 1], "8")
+        self.assertIn("string:image-path:/tmp/arbel.png", staying)
+
+        leaving = kids_watch.notify_command(
+            "Ella's turn", "The clock starts now.", 8, "", False,
+        )
+        self.assertIn("-e", leaving)
+        self.assertEqual(leaving[leaving.index("-u") + 1], "normal")
+        self.assertEqual(leaving[leaving.index("-t") + 1], "4000")
+        self.assertNotIn("-i", leaving)
+
+        self.assertTrue(kids_watch.password_handoff(
+            "This turn is over", "Enter the password to start Ella's turn.",
+        ))
+        self.assertTrue(kids_watch.password_handoff(
+            "Arbel’s turn is over", "Enter the password.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "Screen time is over for today", "Ask a parent to add more time.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "Ella's turn", "The clock starts now.",
+        ))
+        self.assertFalse(kids_watch.password_handoff(
+            "This video is not for this age", "Blocked",
+        ))
+
+    def test_the_tile_is_the_named_kids_pal(self):
+        view = {
+            "active_kid_shape": "baseball",
+            "kids": [
+                {"name": "Arbel", "shape": "football"},
+                {"name": "Ella", "shape": "unicorn"},
+            ],
+        }
+        self.assertEqual(kids_watch.shape_for_notice(view, "Ella's turn"), "unicorn")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Arbel's turn is over"), "football")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Kids Watch"), "baseball")
+        self.assertEqual(kids_watch.shape_for_notice(view, "Ella"), "baseball")
+        self.assertEqual(kids_watch.shape_for_notice({}, "Ella's turn"), "")
+        self.assertEqual(
+            kids_watch.password_notice({
+                "handoff_from_name": "Arbel",
+                "active_kid_name": "Ella",
+            }),
+            ("Arbel's turn is over", "Enter the password to start Ella's turn."),
+        )
+        self.assertEqual(
+            kids_watch.password_notice({"active_kid_name": "Ella"}),
+            ("This turn is over", "Enter the password to start Ella's turn."),
+        )
+        self.assertEqual(kids_watch.password_notice({}), ("", ""))
+
+    def test_a_pal_frame_is_one_png(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = kids_watch.Store(tmp)
+            path = kids_watch.pal_icon_path(store, "baseball")
+            width, height = _png_size(path)
+            self.assertEqual((width, height), (38, 38))
+            self.assertEqual(kids_watch.pal_icon_path(store, "baseball"), path)
+            self.assertEqual(kids_watch.pal_icon_path(store, "missing"), "")
+            self.assertTrue(str(path).startswith(tmp))
+
+    def test_a_test_home_does_not_post_a_toast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = kids_watch.Store(tmp)
+            moment = store.state_dir / "moment.json"
+            moment.parent.mkdir(parents=True, exist_ok=True)
+            moment.write_text(json.dumps({"token": "1796989210728", "kind": "turn"}))
+            sent = []
+
+            def refuse(*_args, **_kwargs):
+                sent.append(True)
+                raise AssertionError("notify-send")
+
+            previous = kids_watch.subprocess.run
+            kids_watch.subprocess.run = refuse
+            saved = os.environ.get("KIDS_WATCH_HOME")
+            os.environ["KIDS_WATCH_HOME"] = tmp
+            try:
+                self.assertEqual(
+                    kids_watch.notify(store, "Ella's turn", "The clock starts now.", False),
+                    0,
+                )
+            finally:
+                kids_watch.subprocess.run = previous
+                if saved is None:
+                    os.environ.pop("KIDS_WATCH_HOME", None)
+                else:
+                    os.environ["KIDS_WATCH_HOME"] = saved
+            self.assertEqual(sent, [])
+            self.assertEqual(json.loads(moment.read_text()), {})
 
 
 if __name__ == "__main__":

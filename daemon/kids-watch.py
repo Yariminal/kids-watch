@@ -211,9 +211,15 @@ def notify(title, body, critical=False):
         pass
 
 
+def _notice_path():
+    # Tests set KIDS_WATCH_HOME. A notice must not land on the real desktop.
+    home = Path(os.environ.get("KIDS_WATCH_HOME") or Path.home())
+    return home / ".local" / "state" / "kids-watch" / "moment.json"
+
+
 def _write_notice(kind, title, body):
     """Tell the shell to show the pal for this notice. The desktop toast stays."""
-    path = Path.home() / ".local" / "state" / "kids-watch" / "moment.json"
+    path = _notice_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -228,6 +234,33 @@ def _write_notice(kind, title, body):
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def retire_notice(store, token):
+    """Drop a notice whose moment is over. Leaves the turn and the PIN alone.
+
+    A newer moment in the same file is kept, so closing one card cannot
+    erase the notice that replaced it.
+    """
+    token = str(token or "")
+    if not token.isdigit() or len(token) > 16:
+        return False
+    path = store.state_dir / "moment.json"
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(current, dict) or str(current.get("token") or "") != token:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text("{}\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
 
 
 def lock_session():
@@ -878,6 +911,9 @@ def dispatch(store, args):
         return run_daemon(store)
     if cmd == "status":
         print(json.dumps(store.read_view()))
+        return 0
+    if cmd == "retire-notice":
+        retire_notice(store, args[1] if len(args) > 1 else "")
         return 0
     if cmd == "check-pin":
         view = store.read_view()

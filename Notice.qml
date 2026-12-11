@@ -6,18 +6,23 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// A small notice with the kid's pal. It is not on the bar, and it does not
-// cover the video: clicks pass through, and the card sits in the corner.
+// A small notice with the kid's pal. It is not on the bar. Clicks pass
+// through. The card sits at the bottom-left, on the Top layer, so it does
+// not cover the notification deck or stay above the open panel.
 Item {
   id: root
 
   property var state: ({})
   property string home: Quickshell.env("HOME")
+  readonly property string cli: home + "/.config/omarchy/plugins/kids.watch/daemon/kids-watch.py"
+  // A moment stays up for a few seconds, then the card is gone.
+  readonly property int holdMs: 4000
   property bool open: false
   property string kind: ""
   property string headline: ""
   property string detail: ""
   property string seenToken: ""
+  property string retiredToken: ""
   property int hopToken: 0
   property int waveToken: 0
   property int shakeToken: 0
@@ -44,11 +49,18 @@ Item {
     return ""
   }
 
-  function fresh(token) {
+  function ageOf(token) {
     var n = Number(token)
-    if (!isFinite(n) || n <= 0) return false
-    var age = Date.now() - n
-    return age >= -2000 && age < 8000
+    if (!isFinite(n) || n <= 0) return 999999999
+    return Date.now() - n
+  }
+
+  function retireToken(token) {
+    var value = String(token || "")
+    if (!/^[0-9]{1,16}$/.test(value) || value === retiredToken || retire.running) return
+    retiredToken = value
+    retire.command = ["python3", root.cli, "retire-notice", value]
+    retire.running = true
   }
 
   function noteMoment(raw) {
@@ -60,14 +72,31 @@ Item {
     }
     if (!parsed || typeof parsed !== "object") return
     var token = String(parsed.token || "")
-    if (!token || token === seenToken || !fresh(parsed.token)) return
+    if (!token) return
+    var age = ageOf(token)
+    // A moment that has passed closes, including one left over from before
+    // this shell started. The file is cleared so a restart cannot bring it back.
+    if (age >= holdMs) {
+      if (open && token === seenToken) {
+        open = false
+        hideTimer.stop()
+      }
+      retireToken(token)
+      return
+    }
+    // A clock that is ahead of the token is not a notice to show.
+    if (age < -2000) return
     var next = String(parsed.kind || "")
     if (headlineFor(next) === "") return
+    // The one-second reread of the same moment must not keep the card up.
+    if (token === seenToken) return
+    // A new moment replaces the card. There is only one.
     seenToken = token
     kind = next
     headline = headlineFor(next)
     detail = plain(parsed.body || "")
     open = true
+    hideTimer.interval = Math.max(400, holdMs - Math.max(0, age))
     hideTimer.restart()
     Qt.callLater(play)
   }
@@ -81,8 +110,20 @@ Item {
 
   Timer {
     id: hideTimer
-    interval: 3200
-    onTriggered: root.open = false
+    interval: root.holdMs
+    onTriggered: {
+      root.open = false
+      root.retireToken(root.seenToken)
+    }
+  }
+
+  Process {
+    id: retire
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0) root.retiredToken = ""
+    }
   }
 
   FileView {
@@ -102,21 +143,37 @@ Item {
     onTriggered: momentFile.reload()
   }
 
-  OverlayWindow {
-    id: panel
-    shown: root.open
-    shownKeyboardFocus: WlrKeyboardFocus.None
+  // A card-sized window, not a fullscreen overlay. Top sits under the
+  // panel and the notification deck, both of which are Overlay.
+  PanelWindow {
+    id: noticeWindow
+    screen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
+    visible: root.open
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "kids-watch-notice"
-    // Clicks go to the window underneath. This card never covers a video.
+    WlrLayershell.layer: WlrLayer.Top
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    // Clicks go to the window underneath.
     mask: Region {}
+
+    anchors {
+      left: true
+      bottom: true
+    }
+    margins {
+      left: Style.space(16)
+      bottom: Style.space(16)
+    }
+
+    implicitWidth: Style.space(320)
+    implicitHeight: card.height
 
     BorderSurface {
       id: card
-      width: Math.min(parent.width - Style.space(24), Style.space(420))
-      anchors.right: parent.right
-      anchors.top: parent.top
-      anchors.rightMargin: Style.space(16)
-      anchors.topMargin: Style.space(56)
+      width: parent.width
+      x: 0
+      y: 0
       color: Qt.rgba(Commons.Color.notifications.background.r, Commons.Color.notifications.background.g, Commons.Color.notifications.background.b, 0.96)
       borderSpec: Border.surfaceSpec("notifications", "border", Commons.Color.notifications.border, Math.max(1, Style.space(2)))
       radius: Style.cornerRadius

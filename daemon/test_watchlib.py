@@ -1083,6 +1083,9 @@ class TurnHandoff(unittest.TestCase):
                 self.assertEqual(kids_watch.dispatch(store, ["handoff-password"]), 0)
                 view = json.loads(Path(tmp, ".local/state/kids-watch/state.json").read_text())
                 self.assertFalse(view["handoff_pending"])
+                moment = json.loads(Path(tmp, ".local/state/kids-watch/moment.json").read_text())
+                self.assertEqual(moment["title"], "Jo's turn")
+                self.assertTrue(str(kids_watch._notice_path()).startswith(tmp))
 
                 store.update(arm)
                 os.environ["KIDS_WATCH_PIN"] = ""
@@ -1774,6 +1777,54 @@ class SessionDiscovery(unittest.TestCase):
         self.assertEqual(found["HYPRLAND_INSTANCE_SIGNATURE"], "sig_new")
         empty = kids_watch.discover_session(root / "missing", omarchy_roots=[])
         self.assertEqual(empty, {})
+
+
+class NoticeLifetime(unittest.TestCase):
+    def test_retiring_a_passed_notice_leaves_the_turn_and_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = kids_watch.Store(home)
+            config_dir = home / ".config" / "kids-watch"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.json"
+            config_path.write_text(json.dumps({
+                "pin": watchlib.hash_pin("1234"),
+                "kids": [{"id": "arbel", "name": "Arbel", "age": 5}],
+            }))
+            state_dir = home / ".local" / "state" / "kids-watch"
+            state_dir.mkdir(parents=True)
+            state_path = state_dir / "state.json"
+            state_path.write_text(json.dumps({
+                "active_kid": "arbel",
+                "handoff": {"pending": False, "from": "ella", "to": "arbel"},
+            }))
+            moment_path = state_dir / "moment.json"
+            moment_path.write_text(json.dumps({
+                "token": "1796989210728",
+                "kind": "turn",
+                "title": "Next turn",
+                "body": "Arbel's turn",
+            }))
+            config_before = config_path.read_text()
+            state_before = state_path.read_text()
+
+            self.assertTrue(kids_watch.retire_notice(store, "1796989210728"))
+            self.assertEqual(json.loads(moment_path.read_text()), {})
+            self.assertEqual(config_path.read_text(), config_before)
+            self.assertEqual(state_path.read_text(), state_before)
+
+            moment_path.write_text(json.dumps({
+                "token": "1796989999999",
+                "kind": "turn",
+                "title": "Next turn",
+                "body": "Ella's turn",
+            }))
+            self.assertFalse(kids_watch.retire_notice(store, "1796989210728"))
+            self.assertEqual(json.loads(moment_path.read_text())["token"], "1796989999999")
+            self.assertFalse(kids_watch.retire_notice(store, "not-a-token"))
+            self.assertEqual(json.loads(moment_path.read_text())["body"], "Ella's turn")
+            self.assertEqual(config_path.read_text(), config_before)
+            self.assertEqual(state_path.read_text(), state_before)
 
 
 class NoticeKind(unittest.TestCase):
